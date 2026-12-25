@@ -1,10 +1,10 @@
-add_library(yhflow_common STATIC
+add_library(fluxel_common STATIC
     src/common.cpp
 )
-add_library(yhflow::common ALIAS yhflow_common)
+add_library(fluxel::common ALIAS fluxel_common)
 
-target_include_directories(yhflow_common PUBLIC
+target_include_directories(fluxel_common PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/api"
 )
-target_compile_features(yhflow_common PUBLIC cxx_std_20)
-yhflow_enable_warnings(yhflow_common)
+target_compile_features(fluxel_common PUBLIC cxx_std_20)
+fluxel_enable_warnings(fluxel_common)

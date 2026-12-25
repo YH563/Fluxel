@@ -1,11 +1,11 @@
-add_library(yhflow_graph STATIC
+add_library(fluxel_graph STATIC
     src/graph.cpp
 )
-add_library(yhflow::graph ALIAS yhflow_graph)
+add_library(fluxel::graph ALIAS fluxel_graph)
 
-target_include_directories(yhflow_graph PUBLIC
+target_include_directories(fluxel_graph PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/api"
 )
-target_link_libraries(yhflow_graph PUBLIC yhflow::common)
-target_compile_features(yhflow_graph PUBLIC cxx_std_20)
-yhflow_enable_warnings(yhflow_graph)
+target_link_libraries(fluxel_graph PUBLIC fluxel::common)
+target_compile_features(fluxel_graph PUBLIC cxx_std_20)
+fluxel_enable_warnings(fluxel_graph)

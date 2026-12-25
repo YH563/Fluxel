@@ -1,11 +1,11 @@
-add_library(yhflow_memory STATIC
+add_library(fluxel_memory STATIC
     src/memory.cpp
 )
-add_library(yhflow::memory ALIAS yhflow_memory)
+add_library(fluxel::memory ALIAS fluxel_memory)
 
-target_include_directories(yhflow_memory PUBLIC
+target_include_directories(fluxel_memory PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/api"
 )
-target_link_libraries(yhflow_memory PUBLIC yhflow::common)
-target_compile_features(yhflow_memory PUBLIC cxx_std_20)
-yhflow_enable_warnings(yhflow_memory)
+target_link_libraries(fluxel_memory PUBLIC fluxel::common)
+target_compile_features(fluxel_memory PUBLIC cxx_std_20)
+fluxel_enable_warnings(fluxel_memory)
