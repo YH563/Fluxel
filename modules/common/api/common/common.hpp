@@ -11,7 +11,11 @@ namespace fluxel::common {
     class Error : public std::runtime_error
     {
     public:
-        explicit Error(const std::string& message) : std::runtime_error(message) {}
+        /**
+         * @brief 构造带消息的 Fluxel 错误。
+         * @param message 错误描述。
+         */
+        explicit Error(const std::string& message);
     };
 
 } // namespace fluxel::common

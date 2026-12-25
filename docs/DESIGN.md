@@ -51,7 +51,7 @@ Edge
 | Node（TaskTemplate） | 计算步骤、输入输出端口、Slot/Lane 需求 | 是 |
 | Edge | 端口之间的类型化数据依赖和 Schema | 是 |
 | Job | 某个 key 的一次图执行实例 | 否 |
-| Slot / SlotLease | 准入名额 + 内存预留的运行时租约 | 否，通过需求挂在 Node/Job 上 |
+| Slot | 槽位使用权 + 固定 workspace 的运行时句柄 | 否，通过需求挂在 Node/Job 上 |
 | Lane | 执行 Node 实例的线程/CUDA stream/资源队列 | 否 |
 
 Slot 不提交任务；任务由 Job/Queue/Scheduler 提交给 Lane。
@@ -63,7 +63,7 @@ Slot 不提交任务；任务由 Job/Queue/Scheduler 提交给 Lane。
 ```text
 JobInstance(key)
   ├─ NodeInstance(node_id, key)
-  ├─ SlotLease
+  ├─ Slot
   └─ state / timing / completion
 ```
 
@@ -122,15 +122,20 @@ Schema
 
 ### 3.3 Slot、MemoryPool 与生命周期
 
-Slot 是任务与资源之间的逻辑绑定/准入单位，不负责实际内存分配；内存由 `MemoryPool` 管理。
+Slot 是任务与资源之间的逻辑绑定/准入单位，由 `SlotPool` 统一管理；底层 slab 内存由 `MemoryPool` 提供。
 
 ```text
-SlotPool / SlotLease
-├─ 槽位准入名额（同时最多 N 个）
+SlotPool
+├─ 槽位容量与空闲列表（同时最多 N 个）
+├─ 一次向 MemoryPool 预留的连续 slab（MemoryReservation）
+├─ 每个槽位固定的对齐 workspace 与 generation
+└─ 统计（容量、占用、峰值、acquire/release/failure）
+
+Slot（move-only RAII 槽位句柄）
 ├─ SlotId{index, generation}
-├─ 预留句柄（MemoryReservation，来自 MemoryPool）
-├─ 可选视图 ByteSpan / TypedSpan<T>
-└─ 统计与释放约定
+├─ 非拥有 SlotPool*（仅归还槽位使用权）
+├─ ByteSpan workspace（SlotLayout 视图）
+└─ 析构 / release() 归还槽位，不释放 slab
 
 MemoryPool
 ├─ 分配/复用/对齐/回收实际内存块
@@ -139,45 +144,61 @@ MemoryPool
 
 Job
 ├─ key
-├─ SlotLease
+├─ Slot
 ├─ BufferVersion / BufferHandle
 └─ 状态、耗时、Completion
 ```
 
 职责边界：
 
-- `SlotPool` 只管理槽位数量、空闲/占用、generation 与 `acquire/release`；不直接 `malloc/free`，不决定丢新/丢旧
-- `MemoryPool` 管理实际内存块；可由 `SlotMemoryProvider` 根据 `SlotLayout` 预留/归还
-- Slot 在获取时向 MemoryPool 申请 `MemoryReservation`（或固定分区块），并把内存视图交给 Job/Task 使用
-- 准入需同时满足 Slot 名额与 MemoryPool 容量；任一失败都要回滚，不能留下半成功状态
+- `SlotPool` 构造时校验槽位容量、内存位置与大小溢出，一次性向 `MemoryPool` 预留 `capacity × stride` 的连续 slab，并把 slab 划分为固定的槽位 workspace
+- `SlotPool` 管理槽位数量、空闲/占用、generation 与 `acquire/release`；热路径不分配/释放内存，不决定丢新/丢旧
+- `MemoryPool` 负责实际内存的分配、复用、对齐和位置；`SlotPool` 通过 `MemoryReservation` 持有 slab 直到析构
+- `Slot` 在获取时只绑定 `SlotPool` 中已有的槽位 workspace，不为单个槽位调用 `MemoryPool` 分配
+- 构造失败（容量为 0、位置不支持、字节数溢出或底层分配失败）必须自动回滚，不能留下部分预留；构造成功后 acquire 不再有内存分配失败路径
 - v1 先做同形状 slot 池（多个任务形状使用多个 pool），不实现任意 per-slot 异构布局
-- `SlotLease` 为 move-only RAII；generation 防止旧句柄误操作新租约
+- `Slot` 为 move-only RAII；generation 防止旧句柄误操作新槽位；`SlotPool` 生命周期必须长于所有 `Slot`
 - 每个 BufferVersion 有消费者引用计数
 - 写完成前不能读；最后一个消费者完成后才能回收/复用
 - 跨执行资源的“完成”必须是实际完成事件（`Completion`/event），而不是入队时间
 - Slot 只有在所有 CPU/GPU 使用者真正完成后才能 release
-- SlotPool 提供 `try_acquire`/`try_acquire_for`；`Block`/`DropNewest`/`DropOldest` 等策略放在上层 `JobQueue`/准入策略
-- `SlotRelease` 表示归还槽位名额与内存预留，供后续 Job 复用，不是释放底层池或结束业务语义
+- SlotPool 提供 `try_acquire`/`try_acquire_for`（失败返回无效 `Slot`）；`Block`/`DropNewest`/`DropOldest` 等策略放在上层 `JobQueue`/准入策略
+- `Slot::release()` / `Slot` 析构只归还槽位使用权并推进 generation，供后续 Job 复用；slab 仅在 `SlotPool` 析构时归还给 `MemoryPool`
 
 寿命流程：
 
 ```text
+SlotPool 构造
+  → 向 MemoryPool 预留连续 slab 并划分 N 个槽位 workspace
+
 try_acquire
-  → 向 MemoryPool 预留 SlotLayout
+  → 从 SlotPool 取空闲槽位，返回 Slot 句柄（绑定 workspace）
   → 填数据 / 产生 BufferVersion
-  → 提交 Job 到队列/Lane
+  → 提交 Job 到队列/Lane（Job 持有 Slot）
   → 所有消费者与 GPU Completion 完成后
-  → 归还 MemoryReservation
-  → 释放 SlotLease
+  → Slot 析构 / release()
+  → 归还槽位使用权（slab 保持到 SlotPool 析构）
 ```
 
 当前 `memory` 模块的接口约定：
 
 - `BufferSpec{name, bytes, alignment, location}`；`SlotLayout` 构造时校验名字非空/唯一、大小 >0、对齐为 2 的幂，并计算各 buffer 偏移与总对齐大小。
-- `MemoryPool` 抽象提供 `reserve(bytes, alignment)`、`supports(location)` 与统计；`HostMemoryPool` 使用对齐 `operator new/delete`，按 `(bytes, alignment)` 缓存复用已归还块。
-- `MemoryReservation` 是 move-only RAII 预留句柄，析构/`reset()` 归还内存；`MemoryPool` 生命周期必须长于其所有 reservation。
-- `SlotMemoryProvider` 绑定 `MemoryPool + SlotLayout`：构造时检查内存池是否支持各 buffer 的 `location`，`reserve()` 返回整块布局内存（空布局不分配）。
-- `HostMemoryPool` 默认只支持 `MemoryLocation::Host`；Pinned/Device 留给 M4 后端扩展。
+- `SlotLayout` 是值语义布局对象（公开头通过 PImpl 隐藏内部状态）；空布局 `required_bytes()==0`、`max_alignment()==1`；`view()` 先校验整块 storage 的大小与最大对齐，再按预计算偏移切片。
+- `MemoryPool` 抽象提供 `reserve(bytes, alignment)`、`supports(location)` 与统计；`reserve` 只在成功获得内存后更新统计，`bytes==0`、非法对齐或底层失败均抛出 `common::Error`。
+- `MemoryPoolStats` 记录 `active_reservations/active_bytes/peak_active_bytes/total_reservations/backend_allocations/reused_blocks`；读取由锁保护并返回快照。
+- `MemoryReservation` 是 move-only RAII 预留句柄，析构/`reset()` 归还内存；空句柄 `valid()==false`、`data()==nullptr`、`size()/alignment()==0`；`MemoryPool` 生命周期必须长于其所有 reservation。
+- `HostMemoryPool` 默认只支持 `MemoryLocation::Host`，使用对齐 `operator new/delete` 并按 `(bytes, alignment)` 缓存复用已归还块；Pinned/Device 留给 M4 后端扩展。
+- `SlotPool` 预留 slab 时通过 `MemoryPool` 检查各 buffer 的 `location` 支持情况，空布局不分配内存。
+
+当前 `runtime` 的 Slot 接口约定（M1）：
+
+- `SlotPool(memory::MemoryPool&, memory::SlotLayout, capacity)` 要求 `capacity > 0`；构造时校验所有 buffer 的 location 受支持、计算按 `max_alignment` 对齐的槽位跨度并检查乘法溢出，随后一次性向 `MemoryPool` 预留 `capacity * stride` 的连续 slab（空布局不预留）。
+- 槽位 workspace 在构造时按 `base + index * stride` 划分，地址与对齐在 `SlotPool` 生命周期内保持稳定；`try_acquire`/`try_acquire_for`/`Slot::release()` 热路径只更新内存中的空闲栈和状态，不分配或释放内存。
+- `SlotId{index, generation}` 标识槽位使用权；`Slot::release()` 只接受匹配 `index`、`in_use` 与当前 `generation` 的归还，成功后 generation 递增并跳过 0，防止重复归还或旧句柄误操作。
+- `Slot` 是 move-only RAII 句柄，公开 `valid/id/data/bytes/size/alignment/release`；空布局槽位 `valid()==true`，但 `data()==nullptr`、`bytes()` 为空、`alignment()==0`；移动后源句柄失效，`release()` 幂等。
+- `try_acquire` 非阻塞，名额耗尽立即返回空句柄；`try_acquire_for(timeout)` 在条件变量上等待归还唤醒，超时或失败同样返回空句柄；两类失败都累计 `acquire_failures`，所有接口线程安全。
+- `SlotPoolStats` 记录 `capacity/in_use/peak_in_use/total_acquires/total_releases/acquire_failures`；`stats()` 在锁内复制快照，`capacity/layout/pool` 在构造后只读。
+- 生命周期固定为 `MemoryPool > SlotPool > Slot`：销毁 `SlotPool` 前必须先销毁或释放所有 `Slot`；`SlotPool` 析构才把 slab 归还给 `MemoryPool`；异步路径必须等 CPU/GPU 使用者真正完成后，再由 Completion 触发 `Slot::release()`。
 
 ## 4. 运行时模型
 
@@ -199,11 +220,11 @@ Lane {
 - 同 Lane 容量满时，其他就绪任务等待
 - 独占资源/Lane 容量为 1 时天然串行
 - 不同 Lane 且资源允许时才可能真正并行
-- Slot 与 Lane 分离：Slot 是内存/准入资源，Lane 是执行资源；一个 Job 的节点可以跨 Lane 执行，SlotLease 可贯穿多个 Lane，直到所有完成事件结束
+- Slot 与 Lane 分离：Slot 是内存/准入资源，Lane 是执行资源；一个 Job 的节点可以跨 Lane 执行，Slot 可随 Job 贯穿多个 Lane，直到所有完成事件结束；异步路径须由 Completion 触发 `Slot::release()`，不能按入队时间归还
 
 ### 4.2 Job 与队列
 
-- `Job` 绑定 `key + SlotLease + NodeInstance 状态`；任务提交由 `Job`/`JobQueue`/调度器完成，不由 Slot 完成
+- `Job` 绑定 `key + Slot + NodeInstance 状态`；任务提交由 `Job`/`JobQueue`/调度器完成，不由 Slot 完成
 - `BoundedJobQueue` 提供队列上限与丢弃策略：
   - `Block`
   - `DropNewest`
@@ -233,7 +254,7 @@ Lane {
 2. Buffer 只在最后一个消费者完成后回收
 3. 同一时刻只有一个写者，读者只读共享
 4. 拷贝、转换和同步显式化，可统计、可优化
-5. SlotPool 只做准入/租约，MemoryPool 管理内存，Lane 管理执行；Slot 不直接分配内存、不提交任务
+5. SlotPool 统一管理槽位与 slab，MemoryPool 提供底层内存，Lane 管理执行；Slot 不直接分配底层内存、不提交任务
 6. Slot 只有等所有 CPU/GPU 使用者实际完成后才能 release
 7. 丢新/丢旧/阻塞等策略位于队列/准入层，不进入 SlotPool 核心
 
@@ -244,11 +265,11 @@ Lane {
 - 静态 DAG 模板与端口/边注册校验
 - Job/Task 实例与 keyed join
 - 不可变 BufferHandle/ByteSpan/TypedSpan、消费者引用计数
-- 通用内存基础设施：`BufferSpec`、`SlotLayout`、`MemoryPool`、`SlotMemoryProvider`、`MemoryReservation`
-- 通用槽位基础设施：`SlotId`、`SlotLease`、`SlotPool`、`SlotPoolStats`
+- 通用内存基础设施：`BufferSpec`、`SlotLayout`、`MemoryPool`、`MemoryReservation`
+- 通用槽位基础设施：`SlotId`、`Slot`、`SlotPool`、`SlotPoolStats`
 - `BoundedJobQueue`/`DropPolicy`、`Job`、CPU Lane（线程池/固定容量）
 - 基础指标（队列等待、拷贝/转换计数、同步等待、Slot 使用率、端到端延迟）
-- 确定性测试：缺输入不启动、key 不混用、fan-in/fan-out、生命周期、Lane 串行/并行、Slot 耗尽与回滚
+- 确定性测试：缺输入不启动、key 不混用、fan-in/fan-out、生命周期、Lane 串行/并行、Slot 耗尽、构造失败清理与等待唤醒
 
 暂不包含：
 
@@ -275,14 +296,27 @@ graph, memory, common <- runtime
 | 模块 | 职责 | 不负责 |
 |---|---|---|
 | `common` | 基础类型、ID、Status、通用工具 | 内存分配、调度、图校验 |
-| `memory` | ByteSpan/TypedSpan、BufferSpec/SlotLayout、MemoryPool、MemoryReservation、SlotMemoryProvider | 任务状态、Lane、图 |
+| `memory` | ByteSpan/TypedSpan、BufferSpec/SlotLayout、MemoryPool、MemoryReservation | 任务状态、Lane、图 |
 | `graph` | Node/TaskTemplate、端口/边、Schema、静态校验与规划 | 线程/流/内存分配 |
-| `runtime` | SlotPool/SlotLease、JobQueue/DropPolicy、Job、Lane/CpuLane、Completion、Scheduler | 图拓扑定义、具体设备算子 |
+| `runtime` | SlotPool/Slot、JobQueue/DropPolicy、Job、Lane/CpuLane、Completion、Scheduler | 图拓扑定义、具体设备算子 |
 
-- 每个模块只有 `api/<module>/<module>.hpp` 一个公开接口头（如 `api/common/common.hpp`）
-- `src/` 下的实现与内部头不跨模块暴露
+- 每个模块只有 `api/<module>/<module>.hpp` 一个公开接口头（如 `api/common/common.hpp`），只保留公开类型/类声明与接口声明；模板 `as_typed<T>` 因泛型实例化保留实现
+- `include/<module>/` 存放内部头文件与 `detail/*State` 成员定义（如 `include/memory/detail/memory_state.hpp`），只通过模块的 PRIVATE include 路径供本模块 `src/` 使用，不对下游暴露
+- `src/` 下的函数实现与内部头不跨模块暴露
 - 依赖方向固定为 `common → graph/memory → runtime`，不允许反向依赖
-- `SlotPool` 通过 `SlotMemoryProvider`/MemoryPool 获取内存，不反向侵入 MemoryPool 内部
+- Slot 相关类型按职责拆分：`SlotLayout`、`MemoryPool`、`MemoryReservation` 在 `memory`；`SlotPool/Slot/SlotId` 在 `runtime`
+- `SlotPool` 通过 `MemoryPool::reserve()` 获取整块 slab，不反向侵入 MemoryPool 内部；`Slot` 只通过 `SlotPool` 归还槽位使用权
+
+### 7.1 代码与注释风格约定
+
+所有 `api/`、`include/`、`src/`、`tests/` 下的 C++ 代码统一遵循：
+
+- **格式**：以 `.clang-format` 为准（LLVM 基底、4 空格缩进、100 列、命名空间缩进、指针左对齐；类型/函数 Allman 大括号，控制语句 K&R）。提交前用 `clang-format --style=file --dry-run --Werror` 校验，全部源码须零违规。
+- **公开接口注释**：`api/<module>/<module>.hpp` 用 Doxygen 风格——类型/类与方法用 `/** @brief ... */` 多行或单行块，参数与异常用 `@param` / `@throws`（如 `@throws common::Error ...`），结构体/类成员行尾说明用 `///<`。
+- **内部头注释**：`include/<module>/detail/*` 首行注明「Fluxel <module> 模块内部...；不通过 api/ 暴露，不属于公开接口。」；命名空间闭合处写 `} // namespace fluxel::<module>::detail`。
+- **实现注释**：`src/` 与 `tests/` 中的行内说明使用 `//` 中文短句，解释意图或约束（如异常安全、锁序、生成代际），不重复代码本身。
+- **include 纪律**：遵循 `.clangd` 的 `UnusedIncludes: Strict`——只直接包含本文件用到的头，公开头不引入多余模块头；`compile_commands.json` 由 CMake 导出供 clangd 使用。
+- **风格检查记录**：2026-12-25 对 M1 全部源码执行 `clang-format` 全量校验；Slot 重构后已重新格式化并构建测试通过，注释风格与既有 `memory` 模块对齐。
 
 ## 8. WindowJob 映射示例
 
@@ -296,8 +330,8 @@ Jetson WindowJob 是 Fluxel 的第一批外部使用场景，窗口/模型逻辑
 
 - `WindowInference` 是复合 Node，内部执行 Router → IQCNN/ResNet-STFT
 - 节点声明 `SlotLayout`（IQ 输入、STFT 功率谱、ResNet 输入图像等）
-- 每个 `window_id` 创建一个 Job + 一个 SlotLease
-- 推理 Lane 执行 Job；结果拷贝到 host 后，确认 GPU/消费者完成再释放 SlotLease
+- 每个 `window_id` 创建一个 Job + 一个 Slot
+- 推理 Lane 执行 Job；结果拷贝到 host 后，确认 GPU/消费者完成再释放 Slot
 
 ### 8.2 后续：显式 Router + Selector + 专家节点
 
@@ -321,7 +355,7 @@ Jetson WindowJob 是 Fluxel 的第一批外部使用场景，窗口/模型逻辑
 ```text
 WindowJobPipeline（Jetson 应用层）
   ├─ Fluxel::memory::MemoryPool / SlotLayout
-  ├─ Fluxel::runtime::SlotPool / SlotLease / JobQueue / Lane / Completion
+  ├─ Fluxel::runtime::SlotPool / Slot / JobQueue / Lane / Completion
   ├─ InferenceWorkflow（Router / IQCNN / ResNet-STFT）
   └─ CudaStftExecutor / TensorRT adapters
 ```
@@ -334,22 +368,23 @@ Fluxel 不包含 `InferenceWindowResult`、ResNet/IQCNN、TensorRT 或具体窗�
 
 - 项目骨架、Fluxel 命名、模块边界与核心设计文档
 
-### M1：CPU-only 通用内存与 Slot 核心（进行中）
+### M1：CPU-only 通用内存与 Slot 核心（已完成，2026-12-25）
 
-- 已完成（2026-12-25）`memory` 模块：
+- `memory` 模块：
   - `ByteSpan/TypedSpan<T>`、`as_typed<T>` 对齐/大小校验；
   - `BufferSpec`、`SlotLayout`（校验、偏移计算、视图）；
   - `MemoryPool`、`HostMemoryPool`（对齐分配、同形状块复用、统计）、`MemoryReservation`；
-  - `SlotMemoryProvider`（绑定 pool + layout，检查 location）；
-  - GoogleTest 用例 `tests/test_memory.cpp`（CTest），覆盖布局、对齐、RAII/移动、复用、provider、多线程竞争。
-- 待实现 `runtime` 模块：`SlotId{index, generation}`、`SlotLease`、`SlotPool`（`try_acquire`/`try_acquire_for`）、`SlotPoolStats`。
-- 后续测试：槽位耗尽/释放、RAII/移动语义、generation 防旧句柄、内存预留失败回滚、多线程竞争。
+  - GoogleTest 用例 `tests/test_memory.cpp`（CTest），覆盖布局、对齐、RAII/移动、复用、多线程竞争。
+- `runtime` 模块 Slot 层：
+  - `SlotId{index, generation}`、`Slot`（move-only RAII 槽位句柄，绑定 `SlotPool*` 与固定 workspace；析构/`release()` 只归还槽位）、`SlotPool`（构造时一次性预留连续 slab、`try_acquire`/`try_acquire_for`、generation 校验与等待唤醒）、`SlotPoolStats`；
+  - `Slot` 显式标注完成门控约束：M1 同步路径析构即归还槽位使用权，M2/M4 异步路径须由 Completion/完成事件触发归还；slab 仅在 `SlotPool` 析构时归还 `MemoryPool`；
+  - GoogleTest 用例 `tests/test_runtime.cpp`，覆盖槽位耗尽/释放、固定 workspace 复用与 generation 递增、RAII/移动、空布局、构造失败清理、等待超时与唤醒、多线程竞争。
 - 验收：CPU-only 构建与测试通过，无 CUDA 依赖。
 
 ### M2：运行时 Job / Queue / Lane 原语
 
 - `BoundedJobQueue` + `DropPolicy`（`Block`/`DropNewest`/`DropOldest`）
-- `Job`/`JobHandle`：key、SlotLease、状态、计时
+- `Job`/`JobHandle`：key、Slot、状态、计时
 - `Lane`/`CpuLane`：固定线程执行队列
 - `Completion`/`ReleaseToken` 接口预留
 - 测试：队列策略、同 Lane 串行、Completion 后才释放 Slot
