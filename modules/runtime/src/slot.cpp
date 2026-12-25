@@ -1,68 +1,116 @@
+#include <runtime/detail/runtime_state.hpp>
 #include <runtime/runtime.hpp>
 
+#include <atomic>
 #include <utility>
 
 namespace fluxel::runtime {
 
     Slot::Slot() noexcept = default;
 
-    Slot::Slot(SlotPool* pool, SlotId id, memory::ByteSpan workspace,
-               std::size_t alignment) noexcept
-        : pool_(pool), id_(id), workspace_(workspace), alignment_(alignment)
+    Slot::Slot(SlotPool* pool, detail::SlotRecord* record) noexcept : pool_(pool), record_(record)
     {
     }
 
     Slot::~Slot() { release(); }
 
-    Slot::Slot(Slot&& other) noexcept
-        : pool_(std::exchange(other.pool_, nullptr)), id_(std::exchange(other.id_, SlotId{})),
-          workspace_(std::exchange(other.workspace_, memory::ByteSpan{})),
-          alignment_(std::exchange(other.alignment_, 0))
+    Slot::Slot(const Slot& other) noexcept : pool_(other.pool_), record_(other.record_)
     {
-        // 用 exchange 清空源句柄，保证移动后源对象 valid() 为 false 且析构不重复归还。
+        // 拷贝只增加同一槽位的引用计数，不复制 payload 也不申请新槽位。
+        if (record_ != nullptr) {
+            record_->ref_count.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    Slot& Slot::operator=(const Slot& other) noexcept
+    {
+        if (this != &other) {
+            // 先释放当前引用，再共享 other 的槽位。
+            release();
+            pool_ = other.pool_;
+            record_ = other.record_;
+            if (record_ != nullptr) {
+                record_->ref_count.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        return *this;
+    }
+
+    Slot::Slot(Slot&& other) noexcept
+        : pool_(std::exchange(other.pool_, nullptr)), record_(std::exchange(other.record_, nullptr))
+    {
     }
 
     Slot& Slot::operator=(Slot&& other) noexcept
     {
         if (this != &other) {
-            // 覆盖前先归还旧槽位；自赋值直接跳过。
+            // 覆盖前先释放当前引用；移动只转移引用，不改变引用计数。
             release();
             pool_ = std::exchange(other.pool_, nullptr);
-            id_ = std::exchange(other.id_, SlotId{});
-            workspace_ = std::exchange(other.workspace_, memory::ByteSpan{});
-            alignment_ = std::exchange(other.alignment_, 0);
+            record_ = std::exchange(other.record_, nullptr);
         }
         return *this;
     }
 
-    // pool_ 非空即持有槽位；空布局槽位同样通过 pool_ 标记有效。
-    bool Slot::valid() const noexcept { return pool_ != nullptr; }
+    // record_ 非空即持有槽位引用；空布局槽位同样通过 record_ 标记有效。
+    bool Slot::valid() const noexcept { return record_ != nullptr; }
 
-    SlotId Slot::id() const noexcept { return id_; }
+    SlotId Slot::id() const noexcept { return record_ != nullptr ? record_->id : SlotId{}; }
 
-    void* Slot::data() noexcept { return workspace_.data(); }
+    SlotClassId Slot::class_id() const noexcept
+    {
+        return record_ != nullptr ? record_->class_id : SlotClassId{};
+    }
 
-    const void* Slot::data() const noexcept { return workspace_.data(); }
+    const memory::SlotLayout& Slot::layout() const
+    {
+        if (record_ == nullptr || pool_ == nullptr) {
+            throw common::Error("Slot::layout: invalid slot handle");
+        }
+        return pool_->layout(record_->class_id);
+    }
 
-    memory::ByteSpan Slot::bytes() noexcept { return workspace_; }
+    void* Slot::data() noexcept { return record_ != nullptr ? record_->workspace.data() : nullptr; }
 
-    memory::ConstByteSpan Slot::bytes() const noexcept { return workspace_; }
+    const void* Slot::data() const noexcept
+    {
+        return record_ != nullptr ? record_->workspace.data() : nullptr;
+    }
 
-    std::size_t Slot::size() const noexcept { return workspace_.size(); }
+    memory::ByteSpan Slot::bytes() noexcept
+    {
+        return record_ != nullptr ? record_->workspace : memory::ByteSpan{};
+    }
 
-    std::size_t Slot::alignment() const noexcept { return alignment_; }
+    memory::ConstByteSpan Slot::bytes() const noexcept
+    {
+        return record_ != nullptr ? memory::ConstByteSpan(record_->workspace)
+                                  : memory::ConstByteSpan{};
+    }
+
+    std::size_t Slot::size() const noexcept
+    {
+        return record_ != nullptr ? record_->workspace.size() : 0;
+    }
+
+    std::size_t Slot::alignment() const noexcept
+    {
+        return record_ != nullptr ? record_->alignment : 0;
+    }
 
     void Slot::release() noexcept
     {
-        if (pool_ == nullptr) {
+        if (record_ == nullptr || pool_ == nullptr) {
             return;
         }
-        // 先清空本地字段再归还池，确保 release 后句柄不会保留指向旧槽位的数据。
+        // 先清空本地句柄，再递减共享引用；只有最后一个引用负责归还槽位。
         SlotPool* pool = std::exchange(pool_, nullptr);
-        const SlotId id = std::exchange(id_, SlotId{});
-        workspace_ = memory::ByteSpan{};
-        alignment_ = 0;
-        pool->release_slot(id);
+        detail::SlotRecord* record = std::exchange(record_, nullptr);
+        const SlotClassId class_id = record->class_id;
+        const SlotId id = record->id;
+        if (record->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            pool->release_slot(class_id, id);
+        }
     }
 
 } // namespace fluxel::runtime

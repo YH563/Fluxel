@@ -3,34 +3,46 @@
 
 #include <runtime/runtime.hpp>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <vector>
 
 namespace fluxel::runtime::detail {
 
-    /** @brief 单个槽位的运行期记录；slots 数组下标即槽位 index。 */
+    /** @brief 单个槽位的运行期记录；地址在 SlotPool 生命周期内稳定。 */
     struct SlotRecord
     {
-        std::uint64_t generation = 1; ///< 从 1 开始；0 保留为无效 generation。
-        bool in_use = false;          ///< 当前是否已被 Slot 句柄占用。
-        memory::ByteSpan workspace;   ///< 指向 slab 内固定位置的 workspace 视图。
+        SlotClassId class_id{};                ///< 所属 SlotClass 身份。
+        SlotId id{};                           ///< 槽位 index 与当前 generation。
+        std::atomic<std::size_t> ref_count{0}; ///< 共享 Slot 句柄引用计数，池外不直接修改。
+        bool in_use = false; ///< 是否被池标记为占用；受 SlotPoolState::mutex 保护。
+        memory::ByteSpan workspace; ///< 指向所属 class slab 内固定位置的 workspace 视图。
+        std::size_t alignment = 0; ///< workspace 对齐值；空布局为 0。
     };
 
-    /** @brief SlotPool 的内部状态；mutex 保护 slots/free_indices/stats 的并发访问。 */
+    /** @brief 一种同形状槽位的分配桶：一份 layout、独立 slab、空闲栈和等待队列。 */
+    struct SlotClassState
+    {
+        memory::SlotLayout layout;         ///< 该类槽位共享的固定布局。
+        std::size_t capacity = 0;          ///< 槽位容量。
+        std::size_t in_use = 0;            ///< 当前占用数；受 SlotPoolState::mutex 保护。
+        memory::MemoryReservation storage; ///< 整块 class slab 的所有权；空布局时无效。
+        std::unique_ptr<SlotRecord[]> slots; ///< 固定大小的槽位记录数组；下标即槽位 index。
+        std::vector<std::size_t> free_indices; ///< 空闲槽位下标栈。
+        std::condition_variable cv; ///< 槽位归还后唤醒等待该类槽位的线程。
+    };
+
+    /** @brief SlotPool 的内部状态；mutex 保护所有 class 的占用状态、空闲栈与聚合统计。 */
     struct SlotPoolState
     {
-        memory::MemoryPool* pool = nullptr; ///< 底层内存池，生命周期长于本状态。
-        memory::SlotLayout layout;          ///< 单个槽位的固定布局。
-        memory::MemoryReservation storage; ///< 整块槽位 slab 的所有权；空布局时无效。
-        std::size_t capacity = 0;          ///< 槽位容量。
-        std::vector<SlotRecord> slots;     ///< 固定大小的槽位记录数组。
-        std::vector<std::size_t> free_indices; ///< 空闲槽位下标栈。
-        mutable std::mutex mutex;   ///< 保护槽位状态、空闲栈与统计的互斥量。
-        std::condition_variable cv; ///< 槽位归还后唤醒等待获取的线程。
-        SlotPoolStats stats{};      ///< 当前统计快照。
+        memory::MemoryPool* pool = nullptr; ///< 共享的底层内存池分配器。
+        std::vector<std::unique_ptr<SlotClassState>> classes; ///< 构造后不再变化，地址稳定。
+        mutable std::mutex mutex; ///< 保护槽位状态、空闲栈与统计的互斥量。
+        SlotPoolStats stats{};    ///< 所有 class 的聚合统计快照。
     };
 
 } // namespace fluxel::runtime::detail

@@ -2,15 +2,17 @@
 #include <runtime/runtime.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <mutex>
+#include <span>
 #include <utility>
 
 namespace fluxel::runtime {
 
     namespace {
 
-        // 计算单个槽位在 slab 内的跨度；向上对齐到布局最大对齐，空布局跨度为 0。
+        // 计算单个槽位在 class slab 内的跨度；向上对齐到布局最大对齐，空布局跨度为 0。
         std::size_t aligned_slot_stride(std::size_t required_bytes, std::size_t alignment)
         {
             if (required_bytes == 0) {
@@ -22,130 +24,204 @@ namespace fluxel::runtime {
             return (required_bytes + alignment - 1) & ~(alignment - 1);
         }
 
+        // 比较两个布局的完整内容，用于拒绝重复 SlotClass 以及按布局查找 class。
+        bool same_layout(const memory::SlotLayout& lhs, const memory::SlotLayout& rhs)
+        {
+            if (lhs.required_bytes() != rhs.required_bytes() ||
+                lhs.max_alignment() != rhs.max_alignment()) {
+                return false;
+            }
+            const std::span<const memory::BufferSpec> lhs_buffers = lhs.buffers();
+            const std::span<const memory::BufferSpec> rhs_buffers = rhs.buffers();
+            if (lhs_buffers.size() != rhs_buffers.size()) {
+                return false;
+            }
+            for (std::size_t i = 0; i < lhs_buffers.size(); ++i) {
+                const memory::BufferSpec& a = lhs_buffers[i];
+                const memory::BufferSpec& b = rhs_buffers[i];
+                if (a.name != b.name || a.bytes != b.bytes || a.alignment != b.alignment ||
+                    a.location != b.location) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool valid_class_id(const detail::SlotPoolState& state, SlotClassId class_id) noexcept
+        {
+            return class_id.valid() && class_id.value < state.classes.size();
+        }
+
     } // namespace
 
-    SlotPool::SlotPool(memory::MemoryPool& pool, memory::SlotLayout layout, std::size_t capacity)
+    SlotPool::SlotPool(memory::MemoryPool& pool, std::vector<SlotClassSpec> classes)
     {
-        if (capacity == 0) {
-            throw common::Error("SlotPool: capacity must be > 0");
+        if (classes.empty()) {
+            throw common::Error("SlotPool: at least one SlotClass is required");
         }
 
-        // 先创建 state_ 并完成元数据赋值；后续任一异常都会自动清理已构造的状态与预留。
+        std::size_t total_capacity = 0;
+        for (std::size_t i = 0; i < classes.size(); ++i) {
+            const SlotClassSpec& spec = classes[i];
+            if (spec.capacity == 0) {
+                throw common::Error("SlotPool: SlotClass capacity must be > 0");
+            }
+            if (spec.capacity > std::numeric_limits<std::size_t>::max() - total_capacity) {
+                throw common::Error("SlotPool: total slot capacity overflow");
+            }
+            total_capacity += spec.capacity;
+
+            for (std::size_t j = 0; j < i; ++j) {
+                if (same_layout(spec.layout, classes[j].layout)) {
+                    throw common::Error("SlotPool: duplicate SlotClass layout");
+                }
+            }
+            // 构造期校验每个 class 的内存池能力，避免热路径才发现 location 不支持。
+            for (const memory::BufferSpec& buffer : spec.layout.buffers()) {
+                if (!pool.supports(buffer.location)) {
+                    throw common::Error("SlotPool: MemoryPool does not support buffer '" +
+                                        buffer.name + "' location");
+                }
+            }
+        }
+
+        // 先创建 state_ 并完成元数据赋值；后续任一异常都会自动清理已构造的 class 与 slab。
         state_ = std::make_unique<detail::SlotPoolState>();
         state_->pool = &pool;
-        state_->layout = std::move(layout);
-        state_->capacity = capacity;
-        state_->stats.capacity = capacity;
+        state_->classes.reserve(classes.size());
+        state_->stats.class_count = classes.size();
+        state_->stats.capacity = total_capacity;
 
-        // 构造期校验内存池能力，避免热路径才发现 location 不支持。
-        for (const memory::BufferSpec& spec : state_->layout.buffers()) {
-            if (!state_->pool->supports(spec.location)) {
-                throw common::Error("SlotPool: MemoryPool does not support buffer '" + spec.name +
-                                    "' location");
+        for (std::size_t class_index = 0; class_index < classes.size(); ++class_index) {
+            SlotClassSpec& spec = classes[class_index];
+            auto slot_class = std::make_unique<detail::SlotClassState>();
+            slot_class->layout = std::move(spec.layout);
+            slot_class->capacity = spec.capacity;
+
+            const std::size_t required_bytes = slot_class->layout.required_bytes();
+            const std::size_t alignment = slot_class->layout.max_alignment();
+            const std::size_t stride = aligned_slot_stride(required_bytes, alignment);
+            if (stride != 0 &&
+                slot_class->capacity > std::numeric_limits<std::size_t>::max() / stride) {
+                throw common::Error("SlotPool: total workspace size overflow");
             }
-        }
 
-        const std::size_t required_bytes = state_->layout.required_bytes();
-        const std::size_t stride =
-            aligned_slot_stride(required_bytes, state_->layout.max_alignment());
-        if (stride != 0 && capacity > std::numeric_limits<std::size_t>::max() / stride) {
-            throw common::Error("SlotPool: total workspace size overflow");
-        }
-
-        // 空布局不申请 slab；非空布局一次性预留 capacity * stride 的连续内存。
-        if (required_bytes != 0) {
-            state_->storage =
-                state_->pool->reserve(stride * capacity, state_->layout.max_alignment());
-        }
-
-        // 每个槽位 workspace 在构造期一次划分好，acquire/release 只改占用状态。
-        state_->slots.resize(capacity);
-        if (required_bytes != 0) {
-            auto* base = static_cast<std::byte*>(state_->storage.data());
-            for (std::size_t i = 0; i < capacity; ++i) {
-                state_->slots[i].workspace = memory::ByteSpan(base + i * stride, required_bytes);
+            // 每个 class 持有独立的 MemoryReservation slab，但都来自同一个共享 MemoryPool。
+            // 空布局 class 不申请 slab，仍按容量管理槽位占用。
+            if (required_bytes != 0) {
+                slot_class->storage = pool.reserve(stride * slot_class->capacity, alignment);
             }
-        }
 
-        state_->free_indices.reserve(capacity);
-        // 逆序压栈，使首次 acquire 优先拿到 index 0。
-        for (std::size_t i = capacity; i-- > 0;) {
-            state_->free_indices.push_back(i);
+            slot_class->slots = std::make_unique<detail::SlotRecord[]>(slot_class->capacity);
+            auto* base =
+                required_bytes != 0 ? static_cast<std::byte*>(slot_class->storage.data()) : nullptr;
+            const SlotClassId class_id{class_index};
+            for (std::size_t i = 0; i < slot_class->capacity; ++i) {
+                detail::SlotRecord& record = slot_class->slots[i];
+                record.class_id = class_id;
+                record.id = SlotId{i, 1};
+                record.workspace = required_bytes != 0
+                                       ? memory::ByteSpan(base + i * stride, required_bytes)
+                                       : memory::ByteSpan{};
+                record.alignment = required_bytes != 0 ? alignment : 0;
+            }
+
+            slot_class->free_indices.reserve(slot_class->capacity);
+            // 逆序压栈，使该 class 首次 acquire 优先拿到 index 0。
+            for (std::size_t i = slot_class->capacity; i-- > 0;) {
+                slot_class->free_indices.push_back(i);
+            }
+            state_->classes.push_back(std::move(slot_class));
         }
     }
 
     SlotPool::~SlotPool() = default;
 
-    Slot SlotPool::try_acquire()
+    Slot SlotPool::try_acquire(SlotClassId class_id)
     {
+        if (!valid_class_id(*state_, class_id)) {
+            throw common::Error("SlotPool::try_acquire: invalid SlotClassId");
+        }
         std::lock_guard<std::mutex> lock(state_->mutex);
-        return try_acquire_locked();
+        return try_acquire_locked(class_id);
     }
 
-    Slot SlotPool::try_acquire_for(std::chrono::steady_clock::duration timeout)
+    Slot SlotPool::try_acquire_for(SlotClassId class_id,
+                                   std::chrono::steady_clock::duration timeout)
     {
+        if (!valid_class_id(*state_, class_id)) {
+            throw common::Error("SlotPool::try_acquire_for: invalid SlotClassId");
+        }
+        detail::SlotClassState& slot_class = *state_->classes[class_id.value];
         std::unique_lock<std::mutex> lock(state_->mutex);
         // 谓词为 true 时持锁返回；超时则本次获取计为失败。
-        if (!state_->cv.wait_for(lock, timeout, [this] { return !state_->free_indices.empty(); })) {
+        if (!slot_class.cv.wait_for(lock, timeout,
+                                    [&slot_class] { return !slot_class.free_indices.empty(); })) {
             ++state_->stats.acquire_failures;
             return {};
         }
-        return try_acquire_locked();
+        return try_acquire_locked(class_id);
     }
 
-    Slot SlotPool::try_acquire_locked()
+    Slot SlotPool::try_acquire_locked(SlotClassId class_id)
     {
-        // 前置条件：调用方已持有 state_->mutex；空闲栈为空时立即返回空句柄。
-        if (state_->free_indices.empty()) {
+        // 前置条件：调用方已持有 state_->mutex 且 class_id 已校验；空闲栈为空时立即返回空句柄。
+        detail::SlotClassState& slot_class = *state_->classes[class_id.value];
+        if (slot_class.free_indices.empty()) {
             ++state_->stats.acquire_failures;
             return {};
         }
 
-        const std::size_t index = state_->free_indices.back();
-        state_->free_indices.pop_back();
-        detail::SlotRecord& record = state_->slots[index];
+        const std::size_t index = slot_class.free_indices.back();
+        slot_class.free_indices.pop_back();
+        detail::SlotRecord& record = slot_class.slots[index];
         record.in_use = true;
-        // 槽位身份在锁内确定；Slot 只携带不可变快照，归还时再校验 generation。
-        const SlotId id{index, record.generation};
+        // 槽位身份在锁内确定；Slot 共享引用快照，归还时再校验 class/index/generation。
+        record.ref_count.store(1, std::memory_order_relaxed);
 
+        ++slot_class.in_use;
         ++state_->stats.total_acquires;
-        state_->stats.in_use = state_->capacity - state_->free_indices.size();
+        ++state_->stats.in_use;
         state_->stats.peak_in_use = std::max(state_->stats.peak_in_use, state_->stats.in_use);
-
-        // 空布局没有实际 workspace，alignment 固定为 0。
-        const std::size_t alignment =
-            state_->layout.required_bytes() == 0 ? 0 : state_->layout.max_alignment();
-        return Slot(this, id, record.workspace, alignment);
+        return Slot(this, &record);
     }
 
-    void SlotPool::release_slot(SlotId id) noexcept
+    void SlotPool::release_slot(SlotClassId class_id, SlotId id) noexcept
     {
-        bool released = false;
+        detail::SlotClassState* slot_class = nullptr;
         {
             std::lock_guard<std::mutex> lock(state_->mutex);
-            // 校验下标、占用状态与 generation，忽略重复或过期归还。
-            if (id.index >= state_->slots.size()) {
+            if (!valid_class_id(*state_, class_id)) {
                 return;
             }
-            detail::SlotRecord& record = state_->slots[id.index];
-            if (!record.in_use || record.generation != id.generation) {
+            slot_class = state_->classes[class_id.value].get();
+            // 校验下标、占用状态与 generation，忽略重复或过期归还。
+            if (id.index >= slot_class->capacity) {
+                return;
+            }
+            detail::SlotRecord& record = slot_class->slots[id.index];
+            if (!record.in_use || !(record.id == id)) {
                 return;
             }
 
             record.in_use = false;
-            ++record.generation;
-            if (record.generation == 0) { // 跳过保留的无效值 0。
-                record.generation = 1;
+            ++record.id.generation;
+            if (record.id.generation == 0) { // 跳过保留的无效值 0。
+                record.id.generation = 1;
             }
-            state_->free_indices.push_back(id.index);
+            slot_class->free_indices.push_back(id.index);
 
+            if (slot_class->in_use > 0) {
+                --slot_class->in_use;
+            }
             ++state_->stats.total_releases;
-            state_->stats.in_use = state_->capacity - state_->free_indices.size();
-            released = true;
+            if (state_->stats.in_use > 0) {
+                --state_->stats.in_use;
+            }
         }
-        // 解锁后再唤醒，避免被唤醒线程立即阻塞在互斥量上。
-        if (released) {
-            state_->cv.notify_one();
+        // 解锁后再唤醒，避免被唤醒线程立即阻塞在互斥量上；每个 class 使用独立条件变量。
+        if (slot_class != nullptr) {
+            slot_class->cv.notify_one();
         }
     }
 
@@ -156,10 +232,34 @@ namespace fluxel::runtime {
         return state_->stats;
     }
 
-    // capacity/layout/pool 在构造完成后不再变化，读取无需加锁。
-    std::size_t SlotPool::capacity() const noexcept { return state_->capacity; }
+    std::size_t SlotPool::class_count() const noexcept { return state_->classes.size(); }
 
-    const memory::SlotLayout& SlotPool::layout() const noexcept { return state_->layout; }
+    std::optional<SlotClassId> SlotPool::find_class(const memory::SlotLayout& layout) const noexcept
+    {
+        // class 构造后不再变化，因此读取无需加锁。
+        for (std::size_t i = 0; i < state_->classes.size(); ++i) {
+            if (same_layout(state_->classes[i]->layout, layout)) {
+                return SlotClassId{i};
+            }
+        }
+        return std::nullopt;
+    }
+
+    const memory::SlotLayout& SlotPool::layout(SlotClassId class_id) const
+    {
+        if (!valid_class_id(*state_, class_id)) {
+            throw common::Error("SlotPool::layout: invalid SlotClassId");
+        }
+        return state_->classes[class_id.value]->layout;
+    }
+
+    std::size_t SlotPool::capacity(SlotClassId class_id) const
+    {
+        if (!valid_class_id(*state_, class_id)) {
+            throw common::Error("SlotPool::capacity: invalid SlotClassId");
+        }
+        return state_->classes[class_id.value]->capacity;
+    }
 
     memory::MemoryPool& SlotPool::pool() const noexcept { return *state_->pool; }
 
