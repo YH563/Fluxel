@@ -11,3 +11,21 @@ target_link_libraries(test_runtime PRIVATE fluxel::runtime GTest::gtest_main)
 fluxel_enable_warnings(test_runtime)
 
 add_test(NAME test_runtime COMMAND test_runtime)
+
+add_executable(test_job test_job.cpp)
+target_link_libraries(test_job PRIVATE fluxel::runtime GTest::gtest_main)
+fluxel_enable_warnings(test_job)
+
+add_test(NAME test_job COMMAND test_job)
+
+add_executable(test_job_pool test_job_pool.cpp)
+target_link_libraries(test_job_pool PRIVATE fluxel::runtime GTest::gtest_main)
+fluxel_enable_warnings(test_job_pool)
+
+add_test(NAME test_job_pool COMMAND test_job_pool)
+
+add_executable(test_job_queue test_job_queue.cpp)
+target_link_libraries(test_job_queue PRIVATE fluxel::runtime GTest::gtest_main)
+fluxel_enable_warnings(test_job_queue)
+
+add_test(NAME test_job_queue COMMAND test_job_queue)

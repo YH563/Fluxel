@@ -1,5 +1,8 @@
 add_library(fluxel_runtime STATIC
     src/runtime.cpp
+    src/job.cpp
+    src/job_pool.cpp
+    src/job_queue.cpp
     src/slot.cpp
     src/slot_pool.cpp
 )
