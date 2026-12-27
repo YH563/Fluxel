@@ -1,7 +1,7 @@
 // Fluxel buffer 模块内部状态定义；仅本模块 src/ 可见，不属于公开接口。
 #pragma once
 
-#include <buffer/buffer.hpp>
+#include "buffer/buffer.hpp"
 
 #include <atomic>
 #include <condition_variable>

@@ -1,7 +1,7 @@
+#include "memory/detail/memory_math.hpp"
+#include "memory/detail/memory_state.hpp"
+#include "memory/memory.hpp"
 #include <cstddef>
-#include <memory/detail/memory_math.hpp>
-#include <memory/detail/memory_state.hpp>
-#include <memory/memory.hpp>
 
 #include <algorithm>
 #include <string_view>

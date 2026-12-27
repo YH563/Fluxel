@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include <memory/memory.hpp>
+#include "memory/memory.hpp"
 
 #include <array>
 #include <atomic>

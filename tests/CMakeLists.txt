@@ -41,3 +41,9 @@ target_link_libraries(test_completion PRIVATE fluxel::execution GTest::gtest_mai
 fluxel_enable_warnings(test_completion)
 
 add_test(NAME test_completion COMMAND test_completion)
+
+add_executable(test_cpu_lane test_cpu_lane.cpp)
+target_link_libraries(test_cpu_lane PRIVATE fluxel::backend_cpu GTest::gtest_main)
+fluxel_enable_warnings(test_cpu_lane)
+
+add_test(NAME test_cpu_lane COMMAND test_cpu_lane)

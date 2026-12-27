@@ -1,8 +1,8 @@
 // Fluxel execution 模块内部执行原语；不通过用户门面暴露，供 runtime/scheduler 与内部测试使用。
 #pragma once
 
-#include <buffer/buffer.hpp>
-#include <common/common.hpp>
+#include "buffer/buffer.hpp"
+#include "common/common.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -515,6 +515,128 @@ namespace fluxel::execution {
 
     private:
         std::unique_ptr<common::BoundedQueue<JobSubmission>> state_;
+    };
+
+    /** @brief Task 执行模式：同步计算 vs 异步提交（供匹配执行后端）。 */
+    enum class ExecutionMode : std::uint8_t
+    {
+        Sync, ///< 函数返回即执行完成（CPU worker 等）。
+        AsyncSubmit ///< 函数只负责提交异步工作，真正完成由后端 event 决定（GPU stream 等）。
+    };
+
+    /** @brief Task 执行结果；AsyncSubmit 模式下表示提交是否成功，不代表异步执行已完成。 */
+    struct TaskResult
+    {
+        bool success = true; ///< 是否成功。
+        std::string error;   ///< 失败原因；成功时为空。
+
+        /** @brief 构造成功结果。 */
+        static TaskResult ok() { return TaskResult{true, {}}; }
+        /** @brief 构造失败结果。 */
+        static TaskResult fail(std::string message)
+        {
+            return TaskResult{false, std::move(message)};
+        }
+    };
+
+    /** @brief 单次任务调用时的视图与上下文（视图生命周期由调度器/Job 保证到本次执行结束）。 */
+    struct TaskCall
+    {
+        std::span<const memory::ConstByteSpan> inputs; ///< 按端口下标排列的只读输入视图。
+        std::span<memory::ByteSpan> outputs; ///< 按端口下标排列的可写输出视图。
+        memory::ByteSpan workspace; ///< 私有 workspace 可写视图；无 workspace 时为空。
+        JobKey key{};               ///< 数据流 join key。
+        JobId id{};                 ///< 本次 Job 执行实例 id。
+        void* execution_context = nullptr; ///< Lane 提供的后端私有执行上下文（CPU 为 nullptr）。
+    };
+
+    /** @brief 任务函数签名：模块 context 归 TaskDescriptor 所有，execution_context 来自 Lane。 */
+    using TaskFn = TaskResult (*)(const TaskCall& call, void* context);
+
+    /** @brief 任务执行描述符；由模板/计划在注册期创建并长期只读持有。 */
+    struct TaskDescriptor
+    {
+        TaskFn fn = nullptr;     ///< 执行函数。
+        void* context = nullptr; ///< 模块/模板上下文（引擎、配置等），长期有效。
+        ExecutionMode mode = ExecutionMode::Sync; ///< 执行模式，需与目标 Lane 支持的模式匹配。
+    };
+
+    /** @brief Lane 标识；由运行时配置分配与统计关联。 */
+    using LaneId = std::uint32_t;
+
+    /** @brief Lane 执行资源能力类型。 */
+    enum class LaneCapability : std::uint8_t
+    {
+        Cpu, ///< CPU 执行资源。
+        Cuda ///< CUDA/GPU 执行资源（后续 backend_cuda）。
+    };
+
+    /**
+     * @brief 提交给 Lane 的一次执行工作单元：一个节点实例在某个 key 上的一次调用。
+     *
+     * 纯值类型（可默认构造、可移动赋值），由调度器/上层组装后 move 给 Lane；
+     * 不驻留任何 allocator 状态，可在固定环形缓冲中传递。inputs/outputs/workspace
+     * 是非拥有视图，其内存由调度器持有的 Job/Slot 引用保持到 Completion 被处理；
+     * Lane 在 Completion fire 后不得继续访问这些视图。
+     */
+    struct WorkItem
+    {
+        const TaskDescriptor* task =
+            nullptr; ///< 执行描述符；归模板/计划所有，生命周期长于 WorkItem。
+        std::span<const memory::ConstByteSpan> inputs; ///< 按端口下标排列的只读输入视图。
+        std::span<memory::ByteSpan> outputs; ///< 按端口下标排列的可写输出视图。
+        memory::ByteSpan workspace;          ///< 私有 workspace 可写视图；可空。
+        JobKey key{};                        ///< 数据流 join key。
+        JobId id{};                          ///< 本次执行实例 id。
+        std::uint32_t node_id = 0;           ///< 节点编号（用于统计/trace 关联）。
+        Completion* completion = nullptr; ///< 完成信号；由调度器持有，Lane 仅借用。
+        /**
+         * @brief 上游完成依赖 token（如 GPU 跨 stream 等待）。
+         *
+         * 调度器从图边推导并填充；Lane 必须在执行/提交前兑现这些依赖。
+         * CPU Lane 要求每个依赖已经 fired()，否则拒绝提交；CUDA Lane 未来可将其
+         * 翻译为设备端 event 等待。依赖数组只需在 try_submit 返回前有效。
+         */
+        std::span<const Completion* const> dependencies{};
+        void* execution_context = nullptr; ///< Lane 执行时填入 TaskCall 的后端私有上下文。
+    };
+
+    /**
+     * @brief 执行后端抽象接口：提交 WorkItem、管理执行并发容量并上报真实完成。
+     *
+     * Lane 拥有执行上下文（线程池、CUDA stream 池等），不拥有 Job/Slot；所有成功接受的
+     * WorkItem 必须最终通过其 Completion（fire + CompletionSink::notify）恰好上报一次。
+     * 调度器只依赖本接口与 LaneCapability/容量声明，不感知底层线程或 stream 实现。
+     */
+    class Lane
+    {
+    public:
+        /** @brief 析构 Lane；实现应先停止并 join 执行资源。 */
+        virtual ~Lane() = default;
+
+        /** @brief 返回 Lane 标识。 */
+        virtual LaneId id() const noexcept = 0;
+        /** @brief 返回 Lane 执行能力类型。 */
+        virtual LaneCapability capability() const noexcept = 0;
+        /** @brief 返回真正可同时执行的 WorkItem 数量（CPU worker 数 / CUDA stream 数）。 */
+        virtual std::size_t execution_concurrency() const noexcept = 0;
+        /**
+         * @brief 返回允许的已接受未完成 WorkItem 上限。
+         * @return 默认等于 execution_concurrency()；后端可放宽以支持内部排队深度。
+         */
+        virtual std::size_t admission_capacity() const noexcept { return execution_concurrency(); }
+        /** @brief 是否支持指定的任务执行模式。 */
+        virtual bool supports_mode(ExecutionMode mode) const noexcept = 0;
+        /**
+         * @brief 尝试接受一个 WorkItem，非阻塞。
+         * @param work 待执行工作；被接受时 move 进 Lane，库存/容量满或模式不匹配返回 false。
+         * @return 成功接受返回 true；失败返回 false 且不得 fire 其 Completion。
+         */
+        virtual bool try_submit(WorkItem&& work) noexcept = 0;
+        /** @brief 关闭提交入口；已接受的 WorkItem 仍需完成并上报。 */
+        virtual void close() noexcept = 0;
+        /** @brief 等待所有已接受的 WorkItem 完成（Completion 已 fire 并通知 sink）。 */
+        virtual void drain() = 0;
     };
 
 } // namespace fluxel::execution

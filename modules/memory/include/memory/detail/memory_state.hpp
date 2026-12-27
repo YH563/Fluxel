@@ -1,7 +1,7 @@
 // Fluxel memory 模块内部状态定义；仅本模块 src/ 可见，不属于公开接口。
 #pragma once
 
-#include <memory/memory.hpp>
+#include "memory/memory.hpp"
 
 #include <cstddef>
 #include <mutex>
