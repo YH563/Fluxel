@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include <runtime/runtime.hpp>
+#include <runtime/detail/slot.hpp>
 
 #include <atomic>
 #include <chrono>

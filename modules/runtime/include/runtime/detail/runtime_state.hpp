@@ -1,7 +1,7 @@
 // Fluxel runtime 模块内部状态定义；仅本模块 src/ 可见，不属于公开接口。
 #pragma once
 
-#include <runtime/runtime.hpp>
+#include <runtime/detail/slot.hpp>
 
 #include <atomic>
 #include <condition_variable>
@@ -43,22 +43,6 @@ namespace fluxel::runtime::detail {
         std::vector<std::unique_ptr<SlotClassState>> classes; ///< 构造后不再变化，地址稳定。
         mutable std::mutex mutex; ///< 保护槽位状态、空闲栈与统计的互斥量。
         SlotPoolStats stats{};    ///< 所有 class 的聚合统计快照。
-    };
-
-    /** @brief BoundedJobQueue 的内部状态；mutex 保护环形缓冲、容量、关闭标志与统计。 */
-    struct JobQueueState
-    {
-        DropPolicy policy = DropPolicy::Block; ///< 溢出策略；构造后不变。
-        std::size_t capacity = 0;              ///< 容量上限；构造后不变。
-        std::vector<JobSubmission> ring;   ///< 固定容量环形缓冲，构造期一次分配。
-        std::size_t head = 0;              ///< 队头下标。
-        std::size_t tail = 0;              ///< 队尾下标（下一个写入位置）。
-        std::size_t count = 0;             ///< 当前深度。
-        bool closed = false;               ///< 是否已关闭。
-        mutable std::mutex mutex;          ///< 保护以上队列状态与统计。
-        std::condition_variable not_empty; ///< 消费者等待队列非空。
-        std::condition_variable not_full;  ///< Block 生产者等待队列有空位。
-        JobQueueStats stats{};             ///< 统计快照。
     };
 
 } // namespace fluxel::runtime::detail

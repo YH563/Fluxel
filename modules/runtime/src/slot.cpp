@@ -1,5 +1,5 @@
 #include <runtime/detail/runtime_state.hpp>
-#include <runtime/runtime.hpp>
+#include <runtime/detail/slot.hpp>
 
 #include <atomic>
 #include <utility>
