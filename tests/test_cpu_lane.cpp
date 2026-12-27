@@ -287,6 +287,7 @@ namespace {
         EXPECT_EQ(gate.finished.load(), 2);
 
         lane.drain(); // 确保在飞计数归零后再提交第三个。
+        // Ensure the in-flight count returns to zero before submitting the third job.
         ASSERT_TRUE(lane.try_submit(&third));
         ASSERT_TRUE(sink.wait_for(3, std::chrono::milliseconds(2000)));
         EXPECT_TRUE(third.completion().fired());

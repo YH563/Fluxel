@@ -1,14 +1,19 @@
 # Fluxel 的 clangd 配置。
+# clangd configuration for Fluxel.
 #
 # CMake 会导出 compile_commands.json，并在项目根创建指向它的符号链接（见
 # CMakeLists.txt），因此 clangd 可以直接使用编译器看到的编译参数。
+# CMake exports compile_commands.json and creates a root symlink to it (see
+# CMakeLists.txt), so clangd can use the exact compiler arguments.
 CompileFlags:
   CompilationDatabase: .
 
 Diagnostics:
   # 报告已包含但未使用的头文件，保持 include 干净。
+  # Report included-but-unused headers to keep includes clean.
   UnusedIncludes: Strict
 
 Index:
   # 打开项目时自动构建后台索引。
+  # Build the background index automatically when opening the project.
   Background: Build

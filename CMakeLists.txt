@@ -33,6 +33,7 @@ if(BUILD_TESTING)
 endif()
 
 # 生成 compile_commands.json，并在项目根创建符号链接，供 clangd 直接读取真实编译参数。
+# Generate compile_commands.json and create a root symlink so clangd sees real compile arguments.
 if(CMAKE_EXPORT_COMPILE_COMMANDS AND UNIX)
     set(FLUXEL_COMPILE_COMMANDS "${CMAKE_BINARY_DIR}/compile_commands.json")
     set(FLUXEL_COMPILE_COMMANDS_LINK "${CMAKE_SOURCE_DIR}/compile_commands.json")

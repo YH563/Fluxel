@@ -16,6 +16,7 @@ namespace {
     TEST(TypedSpanTest, ConvertsAndValidates)
     {
         // 可写/只读视图都按元素类型校验大小与对齐。
+        // Both writable and read-only views validate size and alignment against the element type.
         std::array<std::int32_t, 3> values{1, 2, 3};
         ByteSpan bytes = std::as_writable_bytes(std::span<std::int32_t>(values));
         auto typed = as_typed<std::int32_t>(bytes);
@@ -29,10 +30,12 @@ namespace {
         EXPECT_EQ(const_typed[1], 5);
 
         // 字节数不是元素大小整数倍时拒绝转换。
+        // Rejects conversion when the byte count is not a multiple of the element size.
         std::array<std::byte, 3> short_bytes{};
         EXPECT_THROW((void)as_typed<std::int32_t>(ByteSpan(short_bytes)), Error);
 
         // 首地址未按 T 对齐时拒绝转换。
+        // Rejects conversion when the base address is not aligned for T.
         alignas(64) std::array<std::byte, 64> aligned{};
         EXPECT_THROW((void)as_typed<std::uint32_t>(ByteSpan(aligned).subspan(1, 8)), Error);
     }
@@ -40,6 +43,8 @@ namespace {
     TEST(SlotLayoutTest, ComputesOffsetsAndValidates)
     {
         // 偏移按各 buffer alignment 排布，总大小再对齐到最大 alignment。
+        // Offsets follow each buffer's alignment, and the total size is rounded up to the maximum
+        // alignment.
         SlotLayout layout({
             {"a", 10, 8, MemoryLocation::Host},
             {"b", 20, 64, MemoryLocation::Host},
@@ -57,6 +62,7 @@ namespace {
         EXPECT_EQ(*b_index, 1u);
 
         // 缺失名称与非法 buffer 描述在查询或构造期报错。
+        // Missing names and invalid buffer descriptors raise errors during lookup or construction.
         EXPECT_THROW((void)layout.offset_of("missing"), Error);
 
         auto make_duplicate = [] {
@@ -70,6 +76,7 @@ namespace {
         EXPECT_THROW((void)SlotLayout({{"a", 8, 3, MemoryLocation::Host}}), Error);
 
         // 空布局不占用内存也没有偏移。
+        // An empty layout occupies no memory and has no offsets.
         SlotLayout empty;
         EXPECT_EQ(empty.buffer_count(), 0u);
         EXPECT_EQ(empty.required_bytes(), 0u);
@@ -81,6 +88,7 @@ namespace {
         EXPECT_EQ(pool.stats().active_reservations, 0u);
 
         // 覆盖对齐、统计与 RAII/move 后归还。
+        // Covers alignment, stats, and release through RAII/move.
         void* first_ptr = nullptr;
         {
             MemoryReservation reservation = pool.reserve(100, 64);
@@ -98,6 +106,8 @@ namespace {
             EXPECT_EQ(active.peak_active_bytes, 100u);
 
             // 移动后源句柄失效，目标接管同一地址；reset 后立即归还。
+            // After a move, the source handle becomes invalid and the target takes over the same
+            // address; reset releases it immediately.
             MemoryReservation moved = std::move(reservation);
             EXPECT_FALSE(reservation.valid());
             EXPECT_TRUE(moved.valid());
@@ -115,6 +125,7 @@ namespace {
         EXPECT_EQ(pool.stats().active_reservations, 0u);
 
         // 同形状再次预留应命中缓存块。
+        // A second reservation with the same shape should hit a cached block.
         {
             MemoryReservation reused = pool.reserve(100, 64);
             EXPECT_EQ(reused.data(), first_ptr);
@@ -122,6 +133,7 @@ namespace {
         }
 
         // 非法大小/对齐不产生有效预留。
+        // Invalid size or alignment produces no valid reservation.
         EXPECT_THROW((void)pool.reserve(0, 8), Error);
         EXPECT_THROW((void)pool.reserve(8, 0), Error);
         EXPECT_THROW((void)pool.reserve(8, 3), Error);
@@ -130,6 +142,8 @@ namespace {
     TEST(SlotLayoutTest, ViewsFromReservation)
     {
         // 用一次整块预留承载整个布局，并从同一 storage 切出各 buffer 视图。
+        // Uses one whole-block reservation for the entire layout and slices each buffer view from
+        // the same storage.
         SlotLayout layout({
             {"header", 16, 8, MemoryLocation::Host},
             {"payload", 24, 32, MemoryLocation::Host},
@@ -157,6 +171,8 @@ namespace {
             EXPECT_EQ(reinterpret_cast<std::uintptr_t>(payload.data()) % 32, 0u);
 
             // storage 过小或名称缺失时 view 必须拒绝返回越界切片。
+            // view must reject out-of-bounds slices when storage is too small or the name is
+            // missing.
             EXPECT_THROW(
                 (void)layout.view(reservation.bytes().first(reservation.size() - 1), "header"),
                 Error);
@@ -168,6 +184,8 @@ namespace {
     TEST(MemoryPoolTest, MultithreadedReservations)
     {
         // 多线程并发 reserve/release，统计与剩余计数最终应完全归零。
+        // Concurrent reserve/release across threads; stats and outstanding counts must end at
+        // zero.
         HostMemoryPool pool;
         constexpr int thread_count = 4;
         constexpr int iterations = 1500;

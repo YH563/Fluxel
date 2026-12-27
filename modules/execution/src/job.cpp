@@ -11,6 +11,8 @@ namespace fluxel::execution {
     namespace {
 
         // 判断两个句柄是否指向同一池内同一物理槽位；不依赖数据地址，空布局槽位同样有效。
+        // Determine whether two handles refer to the same physical slot in the same pool; does
+        // not rely on data addresses, and empty-layout slots are also valid.
         bool same_physical_slot(const Slot& lhs, const Slot& rhs)
         {
             if (!lhs.valid() || !rhs.valid()) {
@@ -21,6 +23,8 @@ namespace fluxel::execution {
         }
 
         // 校验端口绑定按 port_index 0..N-1 稠密有序且每个槽位有效。
+        // Validate that port bindings are dense and ordered by port_index 0..N-1, and that
+        // every slot is valid.
         void validate_port_bindings(std::span<const JobPortBinding> bindings, const char* kind)
         {
             for (std::size_t i = 0; i < bindings.size(); ++i) {
@@ -36,6 +40,7 @@ namespace fluxel::execution {
         }
 
         // 校验输入/输出端口规则与槽位重叠规则（v1 禁 in-place）。
+        // Validate input/output port rules and slot overlap rules (v1 forbids in-place).
         void validate_bindings(std::span<const JobPortBinding> inputs,
                                std::span<const JobPortBinding> outputs)
         {
@@ -43,6 +48,8 @@ namespace fluxel::execution {
             validate_port_bindings(outputs, "output");
 
             // 输出槽位是单写者目标，互相之间不得重复，也不得与输入槽位重叠。
+            // Output slots are single-writer targets; they must not repeat among themselves or
+            // overlap input slots.
             for (std::size_t i = 0; i < outputs.size(); ++i) {
                 for (std::size_t j = 0; j < i; ++j) {
                     if (same_physical_slot(outputs[i].slot, outputs[j].slot)) {
@@ -59,6 +66,7 @@ namespace fluxel::execution {
         }
 
         // 校验任务描述可用。
+        // Validate that the task descriptor is usable.
         void validate_task(const TaskDescriptor* task)
         {
             if (task == nullptr || task->fn == nullptr) {
@@ -97,6 +105,8 @@ namespace fluxel::execution {
         validate_bindings(inputs, outputs);
 
         // 先清空旧绑定释放旧槽位引用，再原地复制新绑定（clear + reserve 保留 vector 容量）。
+        // Clear old bindings first to release old slot references, then copy new bindings
+        // in-place (clear + reserve retains vector capacity).
         inputs_.clear();
         outputs_.clear();
         inputs_.reserve(inputs.size());
@@ -121,6 +131,7 @@ namespace fluxel::execution {
     void Job::clear() noexcept
     {
         // 释放全部槽位引用，但保留 vector/string 容量供下次复用。
+        // Release all slot references while retaining vector/string capacity for the next reuse.
         inputs_.clear();
         outputs_.clear();
         id_ = JobId{};

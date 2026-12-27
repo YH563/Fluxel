@@ -26,15 +26,21 @@ namespace {
     }
 
     /** @brief 提供 host 内存池、单 class SlotPool 与槽位获取辅助的测试夹具。 */
+    /// Test fixture providing a host memory pool, a single-class SlotPool, and slot acquisition
+    /// helpers.
     class JobTestFixture : public ::testing::Test
     {
     protected:
-        HostMemoryPool memory_pool;               ///< 底层 host 内存池。
+        HostMemoryPool memory_pool; ///< 底层 host 内存池。
+        // Underlying host memory pool.
         SlotLayout layout = make_host_layout(64); ///< 单 buffer host 布局。
+        // Single-buffer host layout.
         SlotPool slot_pool{memory_pool, std::vector<SlotClassSpec>{SlotClassSpec{layout, 8}}};
         SlotClassId class_id = *slot_pool.find_class(layout); ///< 测试用 class。
+        // Class used for testing.
 
         /** @brief 从测试 class 获取一个槽位。 */
+        /// Acquires a slot from the test class.
         Slot acquire() { return slot_pool.try_acquire(class_id); }
     };
 
@@ -136,12 +142,15 @@ namespace {
     TEST_F(JobTestFixture, RejectsInvalidBindingsAndReleasesSlots)
     {
         // 无效 JobId 或任务描述在构造入口直接拒绝。
+        // Invalid JobId or task descriptors are rejected directly at construction.
         EXPECT_THROW(Job(JobId{0}, JobKey{1}, &kNoopTask, 0, {}, {}), Error);
         EXPECT_THROW(Job(JobId{1}, JobKey{1}, nullptr, 0, {}, {}), Error);
         const TaskDescriptor empty_task{nullptr, nullptr, ExecutionMode::Sync};
         EXPECT_THROW(Job(JobId{1}, JobKey{1}, &empty_task, 0, {}, {}), Error);
 
         // 端口下标必须从 0 开始稠密有序；构造失败时已移入的槽位引用要随之释放。
+        // Port indices must be dense and ordered starting from 0; if construction fails, slot
+        // references already moved in must also be released.
         {
             Slot in = acquire();
             std::vector<JobPortBinding> inputs{{1, std::move(in)}};
@@ -157,12 +166,14 @@ namespace {
         EXPECT_EQ(slot_pool.stats().in_use, 0U);
 
         // 绑定槽位不能是空句柄。
+        // Bound slots must not be empty handles.
         {
             std::vector<JobPortBinding> inputs{{0, Slot{}}};
             EXPECT_THROW(Job(JobId{1}, JobKey{1}, &kNoopTask, 0, std::move(inputs), {}), Error);
         }
 
         // 输出槽位互相重复被拒绝。
+        // Duplicate output slots are rejected.
         {
             Slot out = acquire();
             std::vector<JobPortBinding> outputs{{0, out}, {1, std::move(out)}};
@@ -171,6 +182,7 @@ namespace {
         EXPECT_EQ(slot_pool.stats().in_use, 0U);
 
         // 输出与输入重叠（v1 禁 in-place）。
+        // Output overlapping with input is rejected (in-place is disallowed in v1).
         {
             Slot shared = acquire();
             std::vector<JobPortBinding> inputs{{0, shared}};
@@ -182,6 +194,7 @@ namespace {
         EXPECT_EQ(slot_pool.stats().in_use, 0U);
 
         // 输入槽位之间允许只读共享同一物理槽位。
+        // Input slots may share the same physical slot read-only.
         {
             Slot in = acquire();
             std::vector<JobPortBinding> inputs{{0, in}, {1, std::move(in)}};
@@ -278,6 +291,8 @@ namespace {
             EXPECT_EQ(job.input(0)->slot.id(), input_id);
         }
         // Job 析构释放了输出槽位；保留的输入 Slot 副本仍使输入槽位处于占用状态。
+        // Job destruction releases the output slot; the retained input Slot copy keeps the input
+        // slot in use.
         EXPECT_EQ(slot_pool.stats().in_use, 1U);
         EXPECT_EQ(input_copy.id(), input_id);
         input_copy.release();

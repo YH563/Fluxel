@@ -37,6 +37,7 @@ namespace {
         EXPECT_EQ(out, 2);
 
         // 绕回后继续使用剩余尾部空间与最前面的槽位。
+        // Continues using the remaining tail space and the front slots after wrapping around.
         EXPECT_TRUE(ring.push_back(4));
         EXPECT_TRUE(ring.push_back(5));
         ASSERT_TRUE(ring.pop_front(out));
@@ -118,6 +119,7 @@ namespace {
         EXPECT_FALSE(rejected.accepted);
         EXPECT_FALSE(rejected.evicted);
         EXPECT_EQ(incoming, 20); // 被拒绝时入参不被移走。
+        // The argument is not moved from when the push is rejected.
         EXPECT_EQ(queue.stats().dropped_newest, 1U);
 
         queue.close();

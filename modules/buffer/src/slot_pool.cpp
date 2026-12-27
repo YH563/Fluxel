@@ -13,6 +13,8 @@ namespace fluxel::buffer {
     namespace {
 
         // 计算单个槽位在 class slab 内的跨度；向上对齐到布局最大对齐，空布局跨度为 0。
+        // Compute the stride of a single slot within the class slab; round up to the layout's
+        // maximum alignment; stride is 0 for an empty layout.
         std::size_t aligned_slot_stride(std::size_t required_bytes, std::size_t alignment)
         {
             if (required_bytes == 0) {
@@ -25,6 +27,7 @@ namespace fluxel::buffer {
         }
 
         // 比较两个布局的完整内容，用于拒绝重复 SlotClass 以及按布局查找 class。
+        // Compare two layouts in full to reject duplicate SlotClasses and find classes by layout.
         bool same_layout(const memory::SlotLayout& lhs, const memory::SlotLayout& rhs)
         {
             if (lhs.required_bytes() != rhs.required_bytes() ||
@@ -77,6 +80,8 @@ namespace fluxel::buffer {
                 }
             }
             // 构造期校验每个 class 的内存池能力，避免热路径才发现 location 不支持。
+            // Validate the memory pool's capabilities for each class at construction to avoid
+            // discovering unsupported locations on the hot path.
             for (const memory::BufferSpec& buffer : spec.layout.buffers()) {
                 if (!pool.supports(buffer.location)) {
                     throw common::Error("SlotPool: MemoryPool does not support buffer '" +
@@ -86,6 +91,8 @@ namespace fluxel::buffer {
         }
 
         // 先创建 state_ 并完成元数据赋值；后续任一异常都会自动清理已构造的 class 与 slab。
+        // Create state_ and assign metadata first; any later exception automatically cleans up
+        // constructed classes and slabs.
         state_ = std::make_unique<detail::SlotPoolState>();
         state_->pool = &pool;
         state_->classes.reserve(classes.size());
@@ -108,6 +115,9 @@ namespace fluxel::buffer {
 
             // 每个 class 持有独立的 MemoryReservation slab，但都来自同一个共享 MemoryPool。
             // 空布局 class 不申请 slab，仍按容量管理槽位占用。
+            // Each class holds an independent MemoryReservation slab from the same shared
+            // MemoryPool. Empty-layout classes reserve no slab but still manage slot occupancy by
+            // capacity.
             if (required_bytes != 0) {
                 slot_class->storage = pool.reserve(stride * slot_class->capacity, alignment);
             }
@@ -128,6 +138,7 @@ namespace fluxel::buffer {
 
             slot_class->free_indices.reserve(slot_class->capacity);
             // 逆序压栈，使该 class 首次 acquire 优先拿到 index 0。
+            // Push in reverse order so the first acquire of the class gets index 0.
             for (std::size_t i = slot_class->capacity; i-- > 0;) {
                 slot_class->free_indices.push_back(i);
             }
@@ -155,6 +166,8 @@ namespace fluxel::buffer {
         detail::SlotClassState& slot_class = *state_->classes[class_id.value];
         std::unique_lock<std::mutex> lock(state_->mutex);
         // 谓词为 true 时持锁返回；超时则本次获取计为失败。
+        // Return holding the lock when the predicate is true; a timeout counts this acquire as a
+        // failure.
         if (!slot_class.cv.wait_for(lock, timeout,
                                     [&slot_class] { return !slot_class.free_indices.empty(); })) {
             ++state_->stats.acquire_failures;
@@ -166,6 +179,8 @@ namespace fluxel::buffer {
     Slot SlotPool::try_acquire_locked(SlotClassId class_id)
     {
         // 前置条件：调用方已持有 state_->mutex 且 class_id 已校验；空闲栈为空时立即返回空句柄。
+        // Precondition: caller holds state_->mutex and class_id has been validated; return an
+        // empty handle immediately when the free stack is empty.
         detail::SlotClassState& slot_class = *state_->classes[class_id.value];
         if (slot_class.free_indices.empty()) {
             ++state_->stats.acquire_failures;
@@ -177,6 +192,8 @@ namespace fluxel::buffer {
         detail::SlotRecord& record = slot_class.slots[index];
         record.in_use = true;
         // 槽位身份在锁内确定；Slot 共享引用快照，归还时再校验 class/index/generation。
+        // Slot identity is determined under the lock; Slot shares a snapshot of the reference and
+        // class/index/generation are revalidated on release.
         record.ref_count.store(1, std::memory_order_relaxed);
 
         ++slot_class.in_use;
@@ -196,6 +213,7 @@ namespace fluxel::buffer {
             }
             slot_class = state_->classes[class_id.value].get();
             // 校验下标、占用状态与 generation，忽略重复或过期归还。
+            // Validate index, in-use state, and generation; ignore duplicate or stale releases.
             if (id.index >= slot_class->capacity) {
                 return;
             }
@@ -206,7 +224,8 @@ namespace fluxel::buffer {
 
             record.in_use = false;
             ++record.id.generation;
-            if (record.id.generation == 0) { // 跳过保留的无效值 0。
+            // 跳过保留的无效值 0。 Skip the reserved invalid value 0.
+            if (record.id.generation == 0) {
                 record.id.generation = 1;
             }
             slot_class->free_indices.push_back(id.index);
@@ -220,6 +239,8 @@ namespace fluxel::buffer {
             }
         }
         // 解锁后再唤醒，避免被唤醒线程立即阻塞在互斥量上；每个 class 使用独立条件变量。
+        // Notify after unlocking so woken threads do not immediately block on the mutex; each class
+        // uses its own condition variable.
         if (slot_class != nullptr) {
             slot_class->cv.notify_one();
         }
@@ -228,6 +249,8 @@ namespace fluxel::buffer {
     SlotPoolStats SlotPool::stats() const noexcept
     {
         // 统计在锁内整体拷贝，调用方不会读到半更新快照。
+        // Copy statistics as a whole under the lock so callers never read a partially updated
+        // snapshot.
         std::lock_guard<std::mutex> lock(state_->mutex);
         return state_->stats;
     }
@@ -237,6 +260,7 @@ namespace fluxel::buffer {
     std::optional<SlotClassId> SlotPool::find_class(const memory::SlotLayout& layout) const noexcept
     {
         // class 构造后不再变化，因此读取无需加锁。
+        // Classes do not change after construction, so reading requires no lock.
         for (std::size_t i = 0; i < state_->classes.size(); ++i) {
             if (same_layout(state_->classes[i]->layout, layout)) {
                 return SlotClassId{i};

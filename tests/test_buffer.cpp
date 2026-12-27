@@ -18,14 +18,19 @@ namespace {
     using namespace fluxel::buffer;
 
     /** @brief 可控失败的 host 内存池，用于验证 SlotPool 构造期分配失败时的清理。 */
+    /// A controllable-failure host memory pool for verifying cleanup when SlotPool allocation
+    /// fails during construction.
     class FailingMemoryPool final : public MemoryPool
     {
     public:
-        std::atomic<int> fail_on_call{0};   ///< 第 N 次 allocate 抛异常；0 表示不失败。
+        std::atomic<int> fail_on_call{0}; ///< 第 N 次 allocate 抛异常；0 表示不失败。
+        // Throws on the Nth allocate call; 0 means never fail.
         std::atomic<int> allocate_calls{0}; ///< 累计 allocate 调用次数。
+        // Total number of allocate calls.
 
     protected:
         /** @brief 在指定调用次数抛异常，否则使用对齐 operator new。 */
+        /// Throws on the specified call count; otherwise uses aligned operator new.
         void* allocate(std::size_t bytes, std::size_t alignment) override
         {
             const int call = allocate_calls.fetch_add(1) + 1;
@@ -36,6 +41,7 @@ namespace {
         }
 
         /** @brief 直接释放对齐内存。 */
+        /// Directly frees aligned memory.
         void deallocate(void* ptr, std::size_t, std::size_t alignment) noexcept override
         {
             ::operator delete (ptr, std::align_val_t{alignment});
@@ -43,6 +49,8 @@ namespace {
     };
 
     // 两种不同的测试布局：A 含两个 buffer/两种对齐，B 更小且对齐不同。
+    // Two different test layouts: A has two buffers with two alignments, while B is smaller with
+    // a different alignment.
     SlotLayout make_layout_a()
     {
         return SlotLayout({
@@ -79,6 +87,8 @@ namespace {
             SlotPool slots(pool, {{layout_a, 2}, {layout_b, 3}});
 
             // 每个非空布局各自向同一个 MemoryPool 预留一块 slab，彼此独立但共享分配器。
+            // Each non-empty layout reserves its own slab from the same MemoryPool; slabs are
+            // independent but share the allocator.
             EXPECT_EQ(slots.class_count(), 2u);
             EXPECT_EQ(&slots.pool(), &pool);
             ASSERT_TRUE(slots.find_class(layout_a).has_value());
@@ -102,6 +112,8 @@ namespace {
             EXPECT_EQ(pool.stats().active_bytes, size_a * 2u + size_b * 3u);
 
             // 从两个 class 获取槽位，确认布局、对齐和地址互不混淆。
+            // Acquires slots from both classes and verifies their layouts, alignments, and
+            // addresses do not interfere.
             Slot a0 = slots.try_acquire(id_a);
             ASSERT_TRUE(a0.valid());
             EXPECT_EQ(a0.class_id(), id_a);
@@ -125,6 +137,7 @@ namespace {
             as_typed<std::uint32_t>(b_iq)[0] = 0x5678u;
 
             // 各 class 容量独立：只把 A 占满，B 仍然可以获取。
+            // Capacity is independent per class: filling only A still allows acquiring from B.
             Slot a1 = slots.try_acquire(id_a);
             Slot b1 = slots.try_acquire(id_b);
             Slot b2 = slots.try_acquire(id_b);
@@ -142,6 +155,8 @@ namespace {
             EXPECT_EQ(pool.stats().active_bytes, size_a * 2u + size_b * 3u);
 
             // 释放后同一 class 复用同一地址并推进 generation；slab 仍由池持有。
+            // After release, the same class reuses the same address and advances the generation;
+            // the slab remains owned by the pool.
             const SlotId old_id = a0.id();
             void* old_data = a0.data();
             a0.release();
@@ -155,6 +170,7 @@ namespace {
         }
 
         // 池析构时所有 class slab 都归还给共享 MemoryPool。
+        // When the pool is destroyed, all class slabs are returned to the shared MemoryPool.
         EXPECT_EQ(pool.stats().active_reservations, 0u);
         EXPECT_EQ(pool.stats().active_bytes, 0u);
     }
@@ -172,6 +188,8 @@ namespace {
             void* first_data = first.data();
 
             // 拷贝只增加同一槽位的引用计数，不改变池内占用数。
+            // Copying only increments the reference count of the same slot and does not change
+            // the in-use count.
             Slot copy = first;
             Slot assigned;
             assigned = copy;
@@ -191,6 +209,7 @@ namespace {
             EXPECT_EQ(slots.stats().in_use, 1u);
 
             // 仍有其他共享句柄时不能把槽位再次发出。
+            // The slot cannot be handed out again while other shared handles still exist.
             EXPECT_FALSE(slots.try_acquire(id).valid());
             copy.release();
             EXPECT_TRUE(assigned.valid());
@@ -198,6 +217,8 @@ namespace {
             EXPECT_FALSE(slots.try_acquire(id).valid());
 
             // 最后一个引用销毁后槽位才归还，之后可复用同一地址。
+            // The slot is only released after the last reference is destroyed, after which the
+            // same address can be reused.
             assigned = Slot{};
             EXPECT_EQ(slots.stats().in_use, 0u);
             Slot reused = slots.try_acquire(id);
@@ -229,17 +250,21 @@ namespace {
             EXPECT_EQ(slots.stats().in_use, 2u);
 
             // 拷贝赋值先释放 s1 原先持有的槽位，再共享 s2 的槽位。
+            // Copy assignment first releases the slot previously held by s1, then shares s2's
+            // slot.
             s1 = s2;
             EXPECT_EQ(s1.id(), s2.id());
             EXPECT_EQ(s1.data(), s2.data());
             EXPECT_EQ(slots.stats().in_use, 1u);
 
             // 被释放的旧槽位现在可以被其他获取者复用。
+            // The released old slot can now be reused by another acquirer.
             Slot s3 = slots.try_acquire(id);
             ASSERT_TRUE(s3.valid());
             EXPECT_EQ(slots.stats().in_use, 2u);
 
             s1 = s1; // 自赋值不应释放引用。
+            // Self-assignment must not release the reference.
             EXPECT_TRUE(s1.valid());
             EXPECT_EQ(slots.stats().in_use, 2u);
             s1.release();
@@ -287,6 +312,8 @@ namespace {
         const SlotClassId id_b{1};
 
         // A 占满时非阻塞与等待超时均失败，但不影响 B 获取。
+        // When A is full, both non-blocking acquisition and timed waits fail, without affecting
+        // acquisition from B.
         Slot held_a = slots.try_acquire(id_a);
         ASSERT_TRUE(held_a.valid());
         EXPECT_FALSE(slots.try_acquire(id_a).valid());
@@ -298,6 +325,8 @@ namespace {
         EXPECT_EQ(slots.stats().in_use, 2u);
 
         // 后台等待 A 的线程在槽位归还后获得同一 index 的新 generation。
+        // A background thread waiting on A receives a new generation of the same index after the
+        // slot is returned.
         Slot waiter_result;
         std::thread waiter(
             [&] { waiter_result = slots.try_acquire_for(id_a, std::chrono::seconds(2)); });
@@ -323,12 +352,16 @@ namespace {
         const SlotLayout layout_b = make_layout_b();
 
         // 第二个 class 分配失败时，第一个 class 已预留的 slab 也必须回滚。
+        // If allocation for the second class fails, the slab already reserved for the first class
+        // must also be rolled back.
         pool.fail_on_call.store(2);
         EXPECT_THROW((void)SlotPool(pool, {{layout_a, 2}, {layout_b, 1}}), Error);
         EXPECT_EQ(pool.stats().active_reservations, 0u);
         EXPECT_EQ(pool.stats().active_bytes, 0u);
 
         // 关闭故障后可正常构造，且析构时归还全部 class slab。
+        // Construction succeeds once the failure is cleared, and destruction returns all class
+        // slabs.
         pool.fail_on_call.store(0);
         {
             SlotPool slots(pool, {{layout_a, 2}, {layout_b, 1}});
@@ -378,6 +411,8 @@ namespace {
             const SlotClassId nonempty_id{1};
 
             // 空布局 class 不向 MemoryPool 申请内存，但仍有独立槽位名额。
+            // An empty-layout class requests no memory from MemoryPool but still has its own slot
+            // capacity.
             EXPECT_EQ(slots.class_count(), 2u);
             EXPECT_EQ(slots.capacity(empty_id), 2u);
             EXPECT_EQ(pool.stats().active_reservations, 1u);
@@ -404,6 +439,7 @@ namespace {
             EXPECT_EQ(slots.stats().in_use, 0u);
 
             // 空布局槽位释放后同样复用 index 并推进 generation。
+            // Released empty-layout slots likewise reuse the index and advance the generation.
             Slot empty_again = slots.try_acquire(empty_id);
             ASSERT_TRUE(empty_again.valid());
             EXPECT_EQ(empty_again.id().index, 0u);
@@ -421,6 +457,8 @@ namespace {
     TEST(SlotPoolTest, MultithreadedSharedHandles)
     {
         // 多线程在两个 class 间并发获取/拷贝/释放；每个线程写入自己的 payload。
+        // Multiple threads concurrently acquire/copy/release across two classes; each thread
+        // writes its own payload.
         HostMemoryPool pool;
         constexpr std::size_t capacity_a = 2;
         constexpr std::size_t capacity_b = 1;
