@@ -30,12 +30,6 @@ fluxel_enable_warnings(test_job_pool)
 
 add_test(NAME test_job_pool COMMAND test_job_pool)
 
-add_executable(test_job_queue test_job_queue.cpp)
-target_link_libraries(test_job_queue PRIVATE fluxel::execution GTest::gtest_main)
-fluxel_enable_warnings(test_job_queue)
-
-add_test(NAME test_job_queue COMMAND test_job_queue)
-
 add_executable(test_completion test_completion.cpp)
 target_link_libraries(test_completion PRIVATE fluxel::execution GTest::gtest_main)
 fluxel_enable_warnings(test_completion)

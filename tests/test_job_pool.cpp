@@ -15,6 +15,10 @@ namespace {
     using namespace fluxel::buffer;
     using namespace fluxel::execution;
 
+    TaskResult noop_task(Job&, void*) { return TaskResult::ok(); }
+
+    const TaskDescriptor kNoopTask{&noop_task, nullptr, ExecutionMode::Sync};
+
     SlotLayout make_host_layout(std::size_t bytes, std::size_t alignment = 16)
     {
         return SlotLayout({BufferSpec{"data", bytes, alignment, MemoryLocation::Host}});
@@ -46,21 +50,22 @@ namespace {
         {
             std::vector<JobPortBinding> inputs{{0, env.acquire()}};
             std::vector<JobPortBinding> outputs{{0, env.acquire()}};
-            first = jobs.try_acquire(JobKey{100}, 5, inputs, outputs, Slot{}, t0);
+            first = jobs.try_acquire(JobKey{100}, &kNoopTask, 5, inputs, outputs, t0);
         }
         ASSERT_NE(first, nullptr);
         EXPECT_EQ(first->id(), JobId{1});
         EXPECT_TRUE(first->id().valid());
         EXPECT_EQ(first->key(), JobKey{100});
+        EXPECT_EQ(first->task(), &kNoopTask);
         EXPECT_EQ(first->node_id(), 5U);
-        EXPECT_EQ(first->state(), JobState::Queued);
-        EXPECT_EQ(first->timing().enqueued, t0);
+        EXPECT_EQ(first->state(), JobState::Ready);
+        EXPECT_EQ(first->timing().created, t0);
         EXPECT_EQ(jobs.in_use(), 1U);
 
         {
             std::vector<JobPortBinding> inputs{{0, env.acquire()}};
             std::vector<JobPortBinding> outputs{{0, env.acquire()}};
-            second = jobs.try_acquire(JobKey{101}, 5, inputs, outputs);
+            second = jobs.try_acquire(JobKey{101}, &kNoopTask, 5, inputs, outputs);
         }
         ASSERT_NE(second, nullptr);
         EXPECT_NE(first, second);
@@ -77,7 +82,7 @@ namespace {
         // 池满时非阻塞返回 nullptr，并累计获取失败次数。
         std::vector<JobPortBinding> inputs{{0, env.acquire()}};
         std::vector<JobPortBinding> outputs{{0, env.acquire()}};
-        EXPECT_EQ(jobs.try_acquire(JobKey{102}, 5, inputs, outputs), nullptr);
+        EXPECT_EQ(jobs.try_acquire(JobKey{102}, &kNoopTask, 5, inputs, outputs), nullptr);
         stats = jobs.stats();
         EXPECT_EQ(stats.acquire_failures, 1U);
         EXPECT_EQ(stats.in_use, 2U);
@@ -97,17 +102,16 @@ namespace {
         {
             std::vector<JobPortBinding> inputs{{0, env.acquire()}, {1, env.acquire()}};
             std::vector<JobPortBinding> outputs{{0, env.acquire()}};
-            Slot workspace = env.acquire();
-            EXPECT_EQ(env.slot_pool.stats().in_use, 4U);
+            EXPECT_EQ(env.slot_pool.stats().in_use, 3U);
 
-            job = jobs.try_acquire(JobKey{1}, 2, inputs, outputs, std::move(workspace), t0);
+            job = jobs.try_acquire(JobKey{1}, &kNoopTask, 2, inputs, outputs, t0);
             ASSERT_NE(job, nullptr);
             input_storage = job->inputs().data();
             output_storage = job->outputs().data();
             EXPECT_EQ(job->inputs().size(), 2U);
         }
-        // 局部绑定销毁后仅 Job 持有 4 个槽位引用。
-        EXPECT_EQ(env.slot_pool.stats().in_use, 4U);
+        // 局部绑定销毁后仅 Job 持有 3 个槽位引用。
+        EXPECT_EQ(env.slot_pool.stats().in_use, 3U);
 
         job->mark_running(t0);
         job->mark_failed("boom", t0, t1);
@@ -119,11 +123,12 @@ namespace {
         EXPECT_EQ(env.slot_pool.stats().in_use, 0U);
         // 归还后 Job 被清空，但对象地址仍属于池。
         EXPECT_FALSE(job->id().valid());
-        EXPECT_EQ(job->state(), JobState::Queued);
+        EXPECT_EQ(job->task(), nullptr);
+        EXPECT_EQ(job->state(), JobState::Ready);
         EXPECT_TRUE(job->inputs().empty());
         EXPECT_TRUE(job->outputs().empty());
-        EXPECT_FALSE(job->workspace().valid());
         EXPECT_TRUE(job->error().empty());
+        EXPECT_FALSE(job->completion().fired());
 
         // 重复归还忽略。
         jobs.release(job);
@@ -134,15 +139,14 @@ namespace {
         {
             std::vector<JobPortBinding> inputs{{0, env.acquire()}, {1, env.acquire()}};
             std::vector<JobPortBinding> outputs{{0, env.acquire()}};
-            Slot workspace = env.acquire();
-            Job* again = jobs.try_acquire(JobKey{9}, 3, inputs, outputs, std::move(workspace), t1);
+            Job* again = jobs.try_acquire(JobKey{9}, &kNoopTask, 3, inputs, outputs, t1);
             ASSERT_EQ(again, job);
             EXPECT_EQ(again->id(), JobId{2});
             EXPECT_EQ(again->key(), JobKey{9});
             EXPECT_EQ(again->node_id(), 3U);
-            EXPECT_EQ(again->state(), JobState::Queued);
+            EXPECT_EQ(again->state(), JobState::Ready);
             EXPECT_TRUE(again->error().empty());
-            EXPECT_EQ(again->timing().enqueued, t1);
+            EXPECT_EQ(again->timing().created, t1);
             EXPECT_EQ(again->inputs().data(), input_storage);
             EXPECT_EQ(again->outputs().data(), output_storage);
 
@@ -161,7 +165,8 @@ namespace {
         JobPool jobs(1);
         Slot slot = env.acquire();
         std::vector<JobPortBinding> duplicate_outputs{{0, slot}, {1, slot}};
-        EXPECT_THROW(jobs.try_acquire(JobKey{1}, 0, {}, duplicate_outputs, Slot{}), Error);
+        EXPECT_THROW(jobs.try_acquire(JobKey{1}, &kNoopTask, 0, {}, duplicate_outputs), Error);
+        EXPECT_THROW(jobs.try_acquire(JobKey{1}, nullptr, 0, {}, {}), Error);
         JobPoolStats stats = jobs.stats();
         EXPECT_EQ(stats.in_use, 0U);
         EXPECT_EQ(stats.total_acquires, 0U);
@@ -171,13 +176,13 @@ namespace {
         // 失败不消耗 JobId：下一次成功获取仍拿到 id 1。
         std::vector<JobPortBinding> outputs{{0, slot}};
         const auto now = std::chrono::steady_clock::now();
-        Job* job = jobs.try_acquire(JobKey{2}, 0, {}, outputs, Slot{}, now);
+        Job* job = jobs.try_acquire(JobKey{2}, &kNoopTask, 0, {}, outputs, now);
         ASSERT_NE(job, nullptr);
         EXPECT_EQ(job->id(), JobId{1});
         ASSERT_EQ(job->outputs().size(), 1U);
         EXPECT_EQ(job->outputs()[0].slot.id(), slot.id());
 
-        job->mark_dropped("test drop", now);
+        job->mark_canceled("test cancel", now);
         jobs.release(job);
         stats = jobs.stats();
         EXPECT_EQ(stats.total_acquires, 1U);
@@ -190,14 +195,14 @@ namespace {
         PoolEnv env;
         JobPool jobs(1);
         std::vector<JobPortBinding> outputs{{0, env.acquire()}};
-        Job* job = jobs.try_acquire(JobKey{1}, 0, {}, outputs, Slot{});
+        Job* job = jobs.try_acquire(JobKey{1}, &kNoopTask, 0, {}, outputs);
         ASSERT_NE(job, nullptr);
 
-        // Queued 非终态不可归还。
+        // Ready 非终态不可归还。
         jobs.release(job);
         EXPECT_EQ(jobs.in_use(), 1U);
         EXPECT_TRUE(job->id().valid());
-        EXPECT_EQ(job->state(), JobState::Queued);
+        EXPECT_EQ(job->state(), JobState::Ready);
         EXPECT_EQ(jobs.stats().total_releases, 0U);
 
         // nullptr 与非本池指针被忽略。

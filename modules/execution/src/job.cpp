@@ -1,5 +1,7 @@
 #include "execution/execution.hpp"
 
+#include "common/common.hpp"
+
 #include <span>
 #include <string>
 #include <utility>
@@ -33,14 +35,14 @@ namespace fluxel::execution {
             }
         }
 
-        // 统一校验输入/输出/workspace 的端口规则与槽位重叠规则（v1 禁 in-place）。
+        // 校验输入/输出端口规则与槽位重叠规则（v1 禁 in-place）。
         void validate_bindings(std::span<const JobPortBinding> inputs,
-                               std::span<const JobPortBinding> outputs, const Slot& workspace)
+                               std::span<const JobPortBinding> outputs)
         {
             validate_port_bindings(inputs, "input");
             validate_port_bindings(outputs, "output");
 
-            // 输出槽位是单写者目标，互相之间不得重复，也不得与输入/workspace 重叠。
+            // 输出槽位是单写者目标，互相之间不得重复，也不得与输入槽位重叠。
             for (std::size_t i = 0; i < outputs.size(); ++i) {
                 for (std::size_t j = 0; j < i; ++j) {
                     if (same_physical_slot(outputs[i].slot, outputs[j].slot)) {
@@ -53,18 +55,14 @@ namespace fluxel::execution {
                             "Job: output slot overlaps input slot; in-place is not allowed");
                     }
                 }
-                if (same_physical_slot(outputs[i].slot, workspace)) {
-                    throw common::Error("Job: output slot overlaps workspace slot");
-                }
             }
+        }
 
-            // workspace 是可写私有区，不得与任何输入槽位重叠。
-            if (workspace.valid()) {
-                for (const JobPortBinding& input_binding : inputs) {
-                    if (same_physical_slot(workspace, input_binding.slot)) {
-                        throw common::Error("Job: workspace slot overlaps input slot");
-                    }
-                }
+        // 校验任务描述可用。
+        void validate_task(const TaskDescriptor* task)
+        {
+            if (task == nullptr || task->fn == nullptr) {
+                throw common::Error("Job: task descriptor must be valid");
             }
         }
 
@@ -72,29 +70,31 @@ namespace fluxel::execution {
 
     Job::Job() noexcept = default;
 
-    Job::Job(JobId id, JobKey key, std::uint64_t node_id, std::vector<JobPortBinding> inputs,
-             std::vector<JobPortBinding> outputs, Slot workspace,
-             std::chrono::steady_clock::time_point enqueued_at)
-        : id_(id), key_(key), node_id_(node_id), inputs_(std::move(inputs)),
-          outputs_(std::move(outputs)), workspace_(std::move(workspace))
+    Job::Job(JobId id, JobKey key, const TaskDescriptor* task, std::uint64_t node_id,
+             std::vector<JobPortBinding> inputs, std::vector<JobPortBinding> outputs,
+             std::chrono::steady_clock::time_point created_at)
+        : id_(id), key_(key), task_(task), node_id_(node_id), inputs_(std::move(inputs)),
+          outputs_(std::move(outputs))
     {
         if (!id_.valid()) {
             throw common::Error("Job: JobId must be valid");
         }
-        validate_bindings(inputs_, outputs_, workspace_);
-        timing_.enqueued = enqueued_at;
+        validate_task(task_);
+        validate_bindings(inputs_, outputs_);
+        timing_.created = created_at;
     }
 
     Job::~Job() = default;
 
-    void Job::reset(JobId id, JobKey key, std::uint64_t node_id,
+    void Job::reset(JobId id, JobKey key, const TaskDescriptor* task, std::uint64_t node_id,
                     std::span<const JobPortBinding> inputs, std::span<const JobPortBinding> outputs,
-                    Slot workspace, std::chrono::steady_clock::time_point enqueued_at)
+                    std::chrono::steady_clock::time_point created_at)
     {
         if (!id.valid()) {
             throw common::Error("Job: JobId must be valid");
         }
-        validate_bindings(inputs, outputs, workspace);
+        validate_task(task);
+        validate_bindings(inputs, outputs);
 
         // 先清空旧绑定释放旧槽位引用，再原地复制新绑定（clear + reserve 保留 vector 容量）。
         inputs_.clear();
@@ -107,13 +107,14 @@ namespace fluxel::execution {
         for (const JobPortBinding& binding : outputs) {
             outputs_.push_back(JobPortBinding{binding.port_index, binding.slot});
         }
-        workspace_ = std::move(workspace);
         id_ = id;
         key_ = key;
+        task_ = task;
         node_id_ = node_id;
-        state_ = JobState::Queued;
+        completion_.reset();
+        state_ = JobState::Ready;
         timing_ = JobTiming{};
-        timing_.enqueued = enqueued_at;
+        timing_.created = created_at;
         error_.clear();
     }
 
@@ -122,18 +123,21 @@ namespace fluxel::execution {
         // 释放全部槽位引用，但保留 vector/string 容量供下次复用。
         inputs_.clear();
         outputs_.clear();
-        workspace_.release();
-        error_.clear();
         id_ = JobId{};
         key_ = JobKey{};
+        task_ = nullptr;
         node_id_ = 0;
-        state_ = JobState::Queued;
+        completion_.reset();
+        state_ = JobState::Ready;
         timing_ = JobTiming{};
+        error_.clear();
     }
 
     JobId Job::id() const noexcept { return id_; }
 
     JobKey Job::key() const noexcept { return key_; }
+
+    const TaskDescriptor* Job::task() const noexcept { return task_; }
 
     std::uint64_t Job::node_id() const noexcept { return node_id_; }
 
@@ -144,9 +148,19 @@ namespace fluxel::execution {
         return std::span<const JobPortBinding>(inputs_.data(), inputs_.size());
     }
 
+    std::span<JobPortBinding> Job::inputs() noexcept
+    {
+        return std::span<JobPortBinding>(inputs_.data(), inputs_.size());
+    }
+
     std::span<const JobPortBinding> Job::outputs() const noexcept
     {
         return std::span<const JobPortBinding>(outputs_.data(), outputs_.size());
+    }
+
+    std::span<JobPortBinding> Job::outputs() noexcept
+    {
+        return std::span<JobPortBinding>(outputs_.data(), outputs_.size());
     }
 
     const JobPortBinding* Job::input(PortIndex port) const noexcept
@@ -154,39 +168,46 @@ namespace fluxel::execution {
         return static_cast<std::size_t>(port) < inputs_.size() ? &inputs_[port] : nullptr;
     }
 
+    JobPortBinding* Job::output(PortIndex port) noexcept
+    {
+        return static_cast<std::size_t>(port) < outputs_.size() ? &outputs_[port] : nullptr;
+    }
+
     const JobPortBinding* Job::output(PortIndex port) const noexcept
     {
         return static_cast<std::size_t>(port) < outputs_.size() ? &outputs_[port] : nullptr;
     }
 
-    const Slot& Job::workspace() const noexcept { return workspace_; }
-
     const JobTiming& Job::timing() const noexcept { return timing_; }
 
     const std::string& Job::error() const noexcept { return error_; }
 
+    Completion& Job::completion() noexcept { return completion_; }
+
+    const Completion& Job::completion() const noexcept { return completion_; }
+
     void Job::mark_running(std::chrono::steady_clock::time_point dispatched_at)
     {
-        if (state_ != JobState::Queued) {
-            throw common::Error("Job::mark_running: job is not in Queued state");
+        if (state_ != JobState::Ready) {
+            throw common::Error("Job::mark_running: job is not in Ready state");
         }
         state_ = JobState::Running;
         timing_.dispatched = dispatched_at;
     }
 
     void Job::mark_completed(std::chrono::steady_clock::time_point started_at,
-                             std::chrono::steady_clock::time_point completed_at)
+                             std::chrono::steady_clock::time_point finished_at)
     {
         if (state_ != JobState::Running) {
             throw common::Error("Job::mark_completed: job is not in Running state");
         }
         state_ = JobState::Completed;
         timing_.started = started_at;
-        timing_.completed = completed_at;
+        timing_.finished = finished_at;
     }
 
     void Job::mark_failed(std::string error, std::chrono::steady_clock::time_point started_at,
-                          std::chrono::steady_clock::time_point completed_at)
+                          std::chrono::steady_clock::time_point finished_at)
     {
         if (state_ != JobState::Running) {
             throw common::Error("Job::mark_failed: job is not in Running state");
@@ -194,17 +215,17 @@ namespace fluxel::execution {
         state_ = JobState::Failed;
         error_ = std::move(error);
         timing_.started = started_at;
-        timing_.completed = completed_at;
+        timing_.finished = finished_at;
     }
 
-    void Job::mark_dropped(std::string reason, std::chrono::steady_clock::time_point dropped_at)
+    void Job::mark_canceled(std::string reason, std::chrono::steady_clock::time_point canceled_at)
     {
-        if (state_ != JobState::Queued) {
-            throw common::Error("Job::mark_dropped: job is not in Queued state");
+        if (state_ != JobState::Ready) {
+            throw common::Error("Job::mark_canceled: job is not in Ready state");
         }
-        state_ = JobState::Dropped;
+        state_ = JobState::Canceled;
         error_ = std::move(reason);
-        timing_.completed = dropped_at;
+        timing_.finished = canceled_at;
     }
 
 } // namespace fluxel::execution

@@ -1,5 +1,7 @@
 #include "execution/execution.hpp"
 
+#include "common/common.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -28,10 +30,10 @@ namespace fluxel::execution {
 
     JobPool::~JobPool() = default;
 
-    Job* JobPool::try_acquire(JobKey key, std::uint64_t node_id,
+    Job* JobPool::try_acquire(JobKey key, const TaskDescriptor* task, std::uint64_t node_id,
                               std::span<const JobPortBinding> inputs,
-                              std::span<const JobPortBinding> outputs, Slot workspace,
-                              std::chrono::steady_clock::time_point enqueued_at)
+                              std::span<const JobPortBinding> outputs,
+                              std::chrono::steady_clock::time_point created_at)
     {
         if (free_indices_.empty()) {
             ++stats_.acquire_failures;
@@ -45,8 +47,7 @@ namespace fluxel::execution {
         const std::size_t index = free_indices_.back();
         Job& job = slots_[index];
         try {
-            job.reset(JobId{next_job_id_}, key, node_id, inputs, outputs, std::move(workspace),
-                      enqueued_at);
+            job.reset(JobId{next_job_id_}, key, task, node_id, inputs, outputs, created_at);
         } catch (...) {
             // 校验或分配失败：清理可能半写入的绑定，不弹出空闲槽位也不消耗 JobId。
             job.clear();

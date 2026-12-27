@@ -2,7 +2,6 @@ add_library(fluxel_execution STATIC
     src/completion.cpp
     src/job.cpp
     src/job_pool.cpp
-    src/job_queue.cpp
 )
 add_library(fluxel::execution ALIAS fluxel_execution)
 

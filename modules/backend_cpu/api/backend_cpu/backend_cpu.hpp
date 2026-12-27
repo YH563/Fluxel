@@ -11,11 +11,11 @@ namespace fluxel::backend_cpu {
     /**
      * @brief CPU 执行后端：固定 worker 数线程池实现的 Lane。
      *
-     * 每个 worker 线程执行一个同步（ExecutionMode::Sync）WorkItem：调用任务函数、
-     * 捕获异常转 Failed、填写 started/completed 时间戳、fire Completion 并通过
-     * 构造时注入的 CompletionSink 通知调度器。Lane 不拥有 Job/Slot，也不阻塞等待
-     * 上游/槽位；execution_concurrency 与 admission_capacity 均等于 worker 数，
-     * try_submit 非阻塞、满则返回 false。
+     * 每个 worker 线程执行一个同步（ExecutionMode::Sync）Job：调用任务描述中的执行入口、
+     * 捕获异常转 Failed、填写 started/completed 时间戳、fire Job 的 Completion 并通过构造
+     * 时注入的 CompletionSink 通知调度器。Lane 不拥有 Job/Slot，也不阻塞等待上游/槽位；
+     * execution_concurrency 与 admission_capacity 均等于 worker 数，try_submit 非阻塞、
+     * 满则返回 false。Job 必须由调度器保持存活到完成事件被处理。
      */
     class CpuLane final : public execution::Lane
     {
@@ -46,11 +46,11 @@ namespace fluxel::backend_cpu {
         std::size_t execution_concurrency() const noexcept override;
         /** @brief CPU Lane 只支持 ExecutionMode::Sync。 */
         bool supports_mode(execution::ExecutionMode mode) const noexcept override;
-        /** @brief 非阻塞提交；在飞已满、已关闭、模式不匹配或依赖未完成时返回 false。 */
-        bool try_submit(execution::WorkItem&& work) noexcept override;
-        /** @brief 关闭提交入口；已接受的 WorkItem 仍会被 worker 处理并上报完成。 */
+        /** @brief 非阻塞提交；在飞已满、已关闭或模式不匹配时返回 false。 */
+        bool try_submit(execution::Job* job) noexcept override;
+        /** @brief 关闭提交入口；已接受的 Job 仍会被 worker 处理并上报完成。 */
         void close() noexcept override;
-        /** @brief 等待所有已接受的 WorkItem 完成并通知 sink。 */
+        /** @brief 等待所有已接受的 Job 完成并通知 sink。 */
         void drain() override;
 
     private:

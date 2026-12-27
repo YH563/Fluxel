@@ -126,30 +126,4 @@ namespace {
         EXPECT_TRUE(matched);
     }
 
-    class RecordingSink final : public CompletionSink
-    {
-    public:
-        void notify(Completion* completion) noexcept override
-        {
-            last = completion;
-            ++count;
-        }
-
-        Completion* last = nullptr;
-        int count = 0;
-    };
-
-    TEST(CompletionTest, NotifiesThroughSinkAfterFire)
-    {
-        Completion completion;
-        RecordingSink sink;
-        const auto now = std::chrono::steady_clock::now();
-        ASSERT_TRUE(completion.fire(make_result(CompletionStatus::Success, "", now, now)));
-        sink.notify(&completion);
-
-        EXPECT_EQ(sink.count, 1);
-        EXPECT_EQ(sink.last, &completion);
-        EXPECT_TRUE(sink.last->fired());
-    }
-
 } // namespace

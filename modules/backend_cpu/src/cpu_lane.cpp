@@ -17,21 +17,14 @@ namespace fluxel::backend_cpu {
 
     namespace {
 
-        // 执行单个 WorkItem：填视图、捕获任务异常、写入 Completion 并通知 sink。
-        void execute_work(execution::WorkItem& work, execution::CompletionSink& sink)
+        // 执行单个 Job：调用内部任务入口、捕获异常、写入 Completion 并通知 sink。
+        void execute_job(execution::Job* job, execution::CompletionSink& sink)
         {
-            execution::TaskCall call;
-            call.inputs = work.inputs;
-            call.outputs = work.outputs;
-            call.workspace = work.workspace;
-            call.key = work.key;
-            call.id = work.id;
-            call.execution_context = nullptr; // CPU 同步任务不需要后端执行上下文。
-
             execution::CompletionResult result;
             result.started = std::chrono::steady_clock::now();
             try {
-                execution::TaskResult task_result = work.task->fn(call, work.task->context);
+                const execution::TaskDescriptor* task = job->task();
+                execution::TaskResult task_result = task->fn(*job, task->node_state);
                 if (task_result.success) {
                     result.status = execution::CompletionStatus::Success;
                 } else {
@@ -47,8 +40,8 @@ namespace fluxel::backend_cpu {
             }
             result.completed = std::chrono::steady_clock::now();
 
-            if (work.completion->fire(std::move(result))) {
-                sink.notify(work.completion);
+            if (job->completion().fire(std::move(result))) {
+                sink.notify(job);
             }
         }
 
@@ -56,10 +49,10 @@ namespace fluxel::backend_cpu {
 
     struct CpuLane::State
     {
-        execution::LaneId id = 0;                      ///< Lane 标识。
-        execution::CompletionSink* sink = nullptr;     ///< 完成通知 sink，非拥有。
-        std::size_t concurrency = 0;                   ///< worker 数 = 容量。
-        common::RingBuffer<execution::WorkItem> queue; ///< 固定容量任务队列。
+        execution::LaneId id = 0;                  ///< Lane 标识。
+        execution::CompletionSink* sink = nullptr; ///< 完成通知 sink，非拥有。
+        std::size_t concurrency = 0;               ///< worker 数 = 容量。
+        common::RingBuffer<execution::Job*> queue; ///< 固定容量任务队列。
         std::mutex mutex;                 ///< 保护队列、在飞计数与关闭标志。
         std::condition_variable cv_work;  ///< worker 等待任务/关闭。
         std::condition_variable cv_done;  ///< drain 等待在飞任务归零。
@@ -100,27 +93,25 @@ namespace fluxel::backend_cpu {
         }
 
         /** @brief 非阻塞提交校验与入队。 */
-        bool try_submit(execution::WorkItem&& work) noexcept
+        bool try_submit(execution::Job* job) noexcept
         {
-            if (work.task == nullptr || work.task->fn == nullptr || work.completion == nullptr) {
+            if (job == nullptr) {
+                return false;
+            }
+            const execution::TaskDescriptor* task = job->task();
+            if (task == nullptr || task->fn == nullptr) {
                 return false;
             }
             // CPU Lane 只接受同步任务；异步提交任务必须交给对应后端 Lane。
-            if (work.task->mode != execution::ExecutionMode::Sync) {
+            if (task->mode != execution::ExecutionMode::Sync) {
                 return false;
-            }
-            // CPU 上上游任务在提交前必须已真实完成；依赖 token 未 fired 时拒绝。
-            for (const execution::Completion* dependency : work.dependencies) {
-                if (dependency == nullptr || !dependency->fired()) {
-                    return false;
-                }
             }
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (closing || in_flight >= concurrency || queue.full()) {
                     return false;
                 }
-                if (!queue.push_back(std::move(work))) {
+                if (!queue.push_back(std::move(job))) {
                     return false;
                 }
                 ++in_flight;
@@ -140,7 +131,7 @@ namespace fluxel::backend_cpu {
         void worker_loop()
         {
             for (;;) {
-                execution::WorkItem work;
+                execution::Job* job = nullptr;
                 {
                     std::unique_lock<std::mutex> lock(mutex);
                     cv_work.wait(lock, [this] { return closing || !queue.empty(); });
@@ -150,12 +141,12 @@ namespace fluxel::backend_cpu {
                         }
                         continue;
                     }
-                    if (!queue.pop_front(work)) {
+                    if (!queue.pop_front(job)) {
                         continue;
                     }
                 }
 
-                execute_work(work, *sink);
+                execute_job(job, *sink);
 
                 {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -213,10 +204,7 @@ namespace fluxel::backend_cpu {
         return mode == execution::ExecutionMode::Sync;
     }
 
-    bool CpuLane::try_submit(execution::WorkItem&& work) noexcept
-    {
-        return state_->try_submit(std::move(work));
-    }
+    bool CpuLane::try_submit(execution::Job* job) noexcept { return state_->try_submit(job); }
 
     void CpuLane::close() noexcept { state_->request_close(); }
 
