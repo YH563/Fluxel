@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include <runtime/detail/job_queue.hpp>
+#include <execution/execution.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -14,7 +14,8 @@ namespace {
 
     using fluxel::common::Error;
     using namespace fluxel::memory;
-    using namespace fluxel::runtime;
+    using namespace fluxel::buffer;
+    using namespace fluxel::execution;
 
     SlotLayout make_host_layout(std::size_t bytes, std::size_t alignment = 16)
     {

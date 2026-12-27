@@ -1,10 +1,10 @@
-#include <runtime/detail/runtime_state.hpp>
-#include <runtime/detail/slot.hpp>
+#include <buffer/buffer.hpp>
+#include <buffer/detail/buffer_state.hpp>
 
 #include <atomic>
 #include <utility>
 
-namespace fluxel::runtime {
+namespace fluxel::buffer {
 
     Slot::Slot() noexcept = default;
 
@@ -113,4 +113,4 @@ namespace fluxel::runtime {
         }
     }
 
-} // namespace fluxel::runtime
+} // namespace fluxel::buffer

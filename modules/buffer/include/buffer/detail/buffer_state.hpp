@@ -1,7 +1,7 @@
-// Fluxel runtime 模块内部状态定义；仅本模块 src/ 可见，不属于公开接口。
+// Fluxel buffer 模块内部状态定义；仅本模块 src/ 可见，不属于公开接口。
 #pragma once
 
-#include <runtime/detail/slot.hpp>
+#include <buffer/buffer.hpp>
 
 #include <atomic>
 #include <condition_variable>
@@ -11,7 +11,7 @@
 #include <mutex>
 #include <vector>
 
-namespace fluxel::runtime::detail {
+namespace fluxel::buffer::detail {
 
     /** @brief 单个槽位的运行期记录；地址在 SlotPool 生命周期内稳定。 */
     struct SlotRecord
@@ -45,4 +45,4 @@ namespace fluxel::runtime::detail {
         SlotPoolStats stats{};    ///< 所有 class 的聚合统计快照。
     };
 
-} // namespace fluxel::runtime::detail
+} // namespace fluxel::buffer::detail

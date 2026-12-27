@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include <runtime/detail/slot.hpp>
+#include <buffer/buffer.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -15,7 +15,7 @@ namespace {
 
     using fluxel::common::Error;
     using namespace fluxel::memory;
-    using namespace fluxel::runtime;
+    using namespace fluxel::buffer;
 
     /** @brief 可控失败的 host 内存池，用于验证 SlotPool 构造期分配失败时的清理。 */
     class FailingMemoryPool final : public MemoryPool

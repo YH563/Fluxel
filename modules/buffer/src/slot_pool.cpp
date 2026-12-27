@@ -1,5 +1,5 @@
-#include <runtime/detail/runtime_state.hpp>
-#include <runtime/detail/slot.hpp>
+#include <buffer/buffer.hpp>
+#include <buffer/detail/buffer_state.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -8,7 +8,7 @@
 #include <span>
 #include <utility>
 
-namespace fluxel::runtime {
+namespace fluxel::buffer {
 
     namespace {
 
@@ -263,4 +263,4 @@ namespace fluxel::runtime {
 
     memory::MemoryPool& SlotPool::pool() const noexcept { return *state_->pool; }
 
-} // namespace fluxel::runtime
+} // namespace fluxel::buffer

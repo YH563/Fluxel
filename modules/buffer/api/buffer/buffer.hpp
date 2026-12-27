@@ -1,4 +1,4 @@
-// Fluxel runtime 模块内部槽位原语；不通过 api/ 暴露，不属于公开接口。
+// Fluxel buffer 模块槽位/槽位池接口；不通过 api/ 暴露，不属于公开接口。
 #pragma once
 
 #include <memory/memory.hpp>
@@ -10,7 +10,7 @@
 #include <optional>
 #include <vector>
 
-namespace fluxel::runtime {
+namespace fluxel::buffer {
 
     /** @brief 槽位身份：index 标识 SlotClass 内的固定槽位，generation 防止旧句柄误操作新槽位。 */
     struct SlotId
@@ -231,4 +231,4 @@ namespace fluxel::runtime {
         std::unique_ptr<detail::SlotPoolState> state_;
     };
 
-} // namespace fluxel::runtime
+} // namespace fluxel::buffer

@@ -1,10 +1,10 @@
-#include <runtime/detail/job_queue.hpp>
+#include <execution/execution.hpp>
 
 #include <chrono>
 #include <memory>
 #include <utility>
 
-namespace fluxel::runtime {
+namespace fluxel::execution {
 
     namespace {
 
@@ -82,4 +82,4 @@ namespace fluxel::runtime {
 
     bool BoundedJobQueue::closed() const noexcept { return state_->closed(); }
 
-} // namespace fluxel::runtime
+} // namespace fluxel::execution

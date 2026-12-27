@@ -1,4 +1,4 @@
-#include <runtime/detail/job_pool.hpp>
+#include <execution/execution.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -6,7 +6,7 @@
 #include <memory>
 #include <utility>
 
-namespace fluxel::runtime {
+namespace fluxel::execution {
 
     JobPool::JobPool(std::size_t capacity)
     {
@@ -94,4 +94,4 @@ namespace fluxel::runtime {
 
     std::size_t JobPool::in_use() const noexcept { return stats_.in_use; }
 
-} // namespace fluxel::runtime
+} // namespace fluxel::execution

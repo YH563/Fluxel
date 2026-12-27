@@ -22,6 +22,8 @@ endfunction()
 add_subdirectory(modules/common)
 add_subdirectory(modules/graph)
 add_subdirectory(modules/memory)
+add_subdirectory(modules/buffer)
+add_subdirectory(modules/execution)
 add_subdirectory(modules/runtime)
 
 include(CTest)
