@@ -16,9 +16,7 @@ namespace fluxel::buffer {
 
     Slot::Slot(const Slot& other) noexcept : pool_(other.pool_), record_(other.record_)
     {
-        // 拷贝只增加同一槽位的引用计数，不复制存储区数据也不申请新槽位。
-        // Copying only increments the reference count of the same slot; it copies no storage data
-        // and acquires no new slot.
+        // 拷贝仅共享槽位并增引用计数。 Copy shares slot and bumps refcount only.
         if (record_ != nullptr) {
             record_->ref_count.fetch_add(1, std::memory_order_relaxed);
         }
@@ -27,8 +25,6 @@ namespace fluxel::buffer {
     Slot& Slot::operator=(const Slot& other) noexcept
     {
         if (this != &other) {
-            // 先释放当前引用，再共享 other 的槽位。
-            // Release the current reference first, then share other's slot.
             release();
             pool_ = other.pool_;
             record_ = other.record_;
@@ -47,9 +43,6 @@ namespace fluxel::buffer {
     Slot& Slot::operator=(Slot&& other) noexcept
     {
         if (this != &other) {
-            // 覆盖前先释放当前引用；移动只转移引用，不改变引用计数。
-            // Release the current reference before overwriting; moving only transfers the
-            // reference and does not change the refcount.
             release();
             pool_ = std::exchange(other.pool_, nullptr);
             record_ = std::exchange(other.record_, nullptr);
@@ -57,47 +50,45 @@ namespace fluxel::buffer {
         return *this;
     }
 
-    // record_ 非空即持有槽位引用；空布局槽位同样通过 record_ 标记有效。
-    // A non-null record_ means a slot reference is held; empty-layout slots are also marked valid
-    // via record_.
+    // record_ 非空即持有引用，空布局也有效。 Non-null record_ = ref held (empty layout too).
     bool Slot::valid() const noexcept { return record_ != nullptr; }
 
     SlotId Slot::id() const noexcept { return record_ != nullptr ? record_->id : SlotId{}; }
 
-    SlotClassId Slot::class_id() const noexcept
+    LayoutId Slot::layout_id() const noexcept
     {
-        return record_ != nullptr ? record_->class_id : SlotClassId{};
+        return record_ != nullptr ? record_->layout_id : LayoutId{};
     }
 
-    const memory::SlotLayout& Slot::layout() const
+    const memory::Layout& Slot::layout() const
     {
         if (record_ == nullptr || pool_ == nullptr) {
             throw common::Error("Slot::layout: invalid slot handle");
         }
-        return pool_->layout(record_->class_id);
+        return pool_->layout(record_->layout_id);
     }
 
-    void* Slot::data() noexcept { return record_ != nullptr ? record_->workspace.data() : nullptr; }
+    void* Slot::data() noexcept { return record_ != nullptr ? record_->storage.data() : nullptr; }
 
     const void* Slot::data() const noexcept
     {
-        return record_ != nullptr ? record_->workspace.data() : nullptr;
+        return record_ != nullptr ? record_->storage.data() : nullptr;
     }
 
     memory::ByteSpan Slot::bytes() noexcept
     {
-        return record_ != nullptr ? record_->workspace : memory::ByteSpan{};
+        return record_ != nullptr ? record_->storage : memory::ByteSpan{};
     }
 
     memory::ConstByteSpan Slot::bytes() const noexcept
     {
-        return record_ != nullptr ? memory::ConstByteSpan(record_->workspace)
+        return record_ != nullptr ? memory::ConstByteSpan(record_->storage)
                                   : memory::ConstByteSpan{};
     }
 
     std::size_t Slot::size() const noexcept
     {
-        return record_ != nullptr ? record_->workspace.size() : 0;
+        return record_ != nullptr ? record_->storage.size() : 0;
     }
 
     std::size_t Slot::alignment() const noexcept
@@ -105,20 +96,37 @@ namespace fluxel::buffer {
         return record_ != nullptr ? record_->alignment : 0;
     }
 
+    bool Slot::has_key() const noexcept { return record_ != nullptr && record_->key_bound; }
+
+    common::DataKey Slot::key() const noexcept
+    {
+        return record_ != nullptr ? record_->key : common::DataKey{};
+    }
+
+    void Slot::bind_key(common::DataKey key)
+    {
+        if (record_ == nullptr || pool_ == nullptr) {
+            throw common::Error("Slot::bind_key: invalid slot handle");
+        }
+        if (record_->key_bound) {
+            throw common::Error("Slot::bind_key: key already bound");
+        }
+        record_->key = key;
+        record_->key_bound = true;
+    }
+
     void Slot::release() noexcept
     {
         if (record_ == nullptr || pool_ == nullptr) {
             return;
         }
-        // 先清空本地句柄，再递减共享引用；只有最后一个引用负责归还槽位。
-        // Clear the local handle first, then decrement the shared reference; only the last
-        // reference returns the slot.
+        // 先清空句柄再减引用，最后引用归还槽位。 Clear handle, drop ref; last ref returns slot.
         SlotPool* pool = std::exchange(pool_, nullptr);
         detail::SlotRecord* record = std::exchange(record_, nullptr);
-        const SlotClassId class_id = record->class_id;
+        const LayoutId layout_id = record->layout_id;
         const SlotId id = record->id;
         if (record->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            pool->release_slot(class_id, id);
+            pool->release_slot(layout_id, id);
         }
     }
 

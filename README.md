@@ -1,60 +1,47 @@
 # Fluxel
 
-> A scheduler-centric dataflow framework for heterogeneous execution resources: static typed ports, keyed synchronization, fixed-capacity memory, explicit transfers, and unified Job/Lane execution.
+> A scheduler-centric dataflow framework for heterogeneous execution resources: single-source keyed DAGs, typed ports, fixed-capacity slot memory, and explicit Job/Lane execution.
 
 English | [简体中文](README.zh-CN.md)
 
-Current stage: **early execution primitives completed** — `common`, `memory`, `buffer`, `execution`, and `backend_cpu` are in place with tests; `graph` and `runtime` are shells that will receive the graph/plan and scheduler layers next.
+Current stage: **core primitives, data-key/slot memory, port/node templates, and static graphs are complete** — `common`, `memory`, `buffer`, `execution`, `backend_cpu`, and `graph` are implemented and tested; the `runtime` scheduler is next.
 
 ## Direction
 
-Fluxel focuses on the coupled problems of streaming dataflow runtimes:
+Fluxel focuses on the coupled problems of real-time/edge dataflow runtimes:
 
-1. **Graph-first definition**: developers declare processing nodes, typed input/output ports, internal node state, and edges between ports.
-2. **Keyed synchronization**: every data version carries a framework-managed key so multi-input nodes only run after all required inputs for the same key are ready.
-3. **Unified memory lifetime**: data lives in fixed-capacity slots managed by `SlotPool`/`MemoryPool`; read-only fan-out shares slots and the last reference returns storage.
-4. **Heterogeneous execution**: CPU workers and GPU streams/NPU queues are exposed through the same `Lane` and `Completion` contracts.
-5. **Static planning**: port layouts, buffer capacities, Job slots, and memory pools are fixed at initialization; the runtime does not grow memory dynamically in the hot path.
-6. **Streaming buffers (planned)**: modules will interact with typed read/write port interfaces while ring-buffer internals, key metadata, and cursors stay hidden in the framework.
+1. **Single-source static DAG**: one invocation executes a single-entry acyclic graph; no multi-source time synchronization, in-graph cycles/feedback, or runtime graph rewiring.
+2. **Port-edge semantics**: edges connect output ports to input ports; every input port has exactly one incoming edge, outputs may fan out; control dependencies use empty-layout ports.
+3. **Keyed synchronization**: every data version carries a `DataKey` bound to its `Slot`; a multi-input node runs only when all required inputs for the same key are ready.
+4. **Unified memory lifetime**: data lives in fixed-capacity `Slot`s managed by `SlotPool` regions partitioned by `Layout`; read-only fan-out shares slots and the last reference returns storage.
+5. **Heterogeneous execution**: CPU workers and future GPU streams/NPU queues share the `Lane`/`Completion` contracts.
+6. **Static capacity planning**: slot regions, queue depths, Job slots, and memory pools are fixed at initialization; no hot-path growth.
+7. **Typed nodes**: developers only provide `Inputs`/`Outputs` port lists and `TaskResult run(const Inputs&, Outputs&)`; keys, Jobs, and queues are framework-managed.
 
 ## Core model
 
-- **Node / TaskTemplate (planned graph layer)**: static processing definition with fixed input/output port layouts, persistent callable/state, concurrency policy, and Lane capability requirements.
-- **Job**: one execution activation of a node for one key. A Job is also the execution unit handed to a Lane:
-  - owns input/output `Slot` handles and a one-shot `Completion`;
-  - stores `JobId`, `JobKey`, node/task reference, input/output key, and minimal lifecycle/timing;
-  - does **not** own Workspace, raw views, callable state, backend execution context, or a separate `WorkItem` wrapper.
-- **Completion**: one-shot result envelope embedded in the Job; Lanes/workers fire it and notify the scheduler through `CompletionSink::notify(Job*)`.
-- **Lane / CpuLane**: execution backend abstraction. `CpuLane` runs synchronous Jobs on a fixed worker pool; `Lane` is the extension point for future CUDA and NPU backends.
-- **Memory / Slot**:
-  - `MemoryPool` reserves aligned memory blocks as move-only RAII `MemoryReservation` handles;
-  - `SlotLayout` describes fixed named buffers inside one slot;
-  - `SlotPool` groups same-shaped slots into `SlotClass` buckets with independent slabs, free stacks, and generations;
-  - `Slot` is a shared ref-count handle; the last release returns the slot to its class.
-- **Task interface**:
-  - author-facing interface is typed Inputs/Outputs only: `TaskResult run(const Inputs&, Outputs&)`;
-  - no Workspace, key, `ByteSpan`, or context parameters in the author contract;
-  - module configuration and persistent state stay in the node's callable/functor/lambda; local temporary state is managed by the module itself.
-- **Key semantics (target)**:
-  - the external caller supplies the initial key; all sources start with the same key;
-  - the framework owns key progression with a deterministic `KeyPolicy`;
-  - `NodePlan` declares each node's key transition, so the scheduler knows a Job's current key and its output key(s) before completion;
-  - multiple keys may be in flight; records in future streaming buffers carry key metadata;
-  - branching paths joining at the same node must produce matching keys — ordinary nodes propagate by default, while explicit key steps are validated by the plan.
+- **Port templates**: `Control` (empty-layout token), `PortTraits<T>`, `In<T, QueueDepth = 1>`, `Out<T>`, `Inputs<In<...>...>`, `Outputs<Out<...>...>`; port count is template arity and indices follow declaration order.
+- **Node concept / node instances**: ordinary callables/structs with `Inputs`/`Outputs` and `run`; `Graph::add_node<T>` validates at compile time and generates a typed `TaskFn` adapter. Node instance configuration/state is developer-owned; the framework only keeps it alive and invokes it.
+- **Graph**: `source<T>()` declares the unique source, `add_node<T>(...)` adds nodes, `connect(out_port, in_port)` connects port handles, and `build()` validates and freezes node/port/route fixed arrays. There is no separate Plan/compiler artifact type.
+- **DataKey / Slot**: `DataKey` is equality-only; `Slot` metadata strongly binds a key; the scheduler auto-generates increasing keys on source commit and nodes pass them through; a Job does not store a key.
+- **Memory / SlotPool**: `Layout { bytes, alignment, location }` describes one contiguous slot unit; `SlotPool` reserves shared slot regions per layout with arbitrary key coexistence, ref-counting, generation, and key clearing on release.
+- **Job / Completion / Lane**:
+  - a `Job` is one node activation binding input/output `Slot` handles and a one-shot `Completion`, with no key field;
+  - `CpuLane` runs synchronous Jobs on a fixed worker pool; `Lane` is the extension point for future CUDA/NPU backends.
 
 ## Current implementation
 
 | Module | Contents | Status |
 |---|---|---|
-| `common` | `Error`, `DropPolicy`, fixed-capacity `RingBuffer<T>`, thread-safe `BoundedQueue<T>` | Implemented |
-| `memory` | `ByteSpan`/`TypedSpan`, `BufferSpec`/`SlotLayout`, `MemoryPool`/`HostMemoryPool`, `MemoryReservation` | Implemented |
-| `buffer` | `SlotId`, `SlotClassId`, `SlotClassSpec`, shared `Slot`, multi-class `SlotPool` | Implemented |
-| `execution` | `JobKey`, `JobId`, `TaskResult`, `TaskDescriptor`, `Completion`, `Job`, `JobPool`, `Lane` | Implemented |
+| `common` | `Error`, `DropPolicy`, `RingBuffer<T>`, `BoundedQueue<T>`, `DataKey`/`DataKeyHash` | Implemented |
+| `memory` | `ByteSpan`/`TypedSpan`, `Layout`/`layout_of<T>()`, `MemoryPool`/`HostMemoryPool`, `MemoryReservation` | Implemented |
+| `buffer` | `LayoutId`, `LayoutRegionSpec`, shared `Slot` (key metadata), layout-region `SlotPool` | Implemented |
+| `execution` | `JobId`, `TaskResult`, `TaskDescriptor`, `Completion`, `Job`, `JobPool`, `Lane` | Implemented |
 | `backend_cpu` | `CpuLane` fixed worker pool | Implemented |
-| `graph` | Future `TaskTemplate`/graph/plan layer | Shell |
-| `runtime` | Future scheduler/runtime facade | Shell |
+| `graph` | `port.hpp`, `node.hpp`, static `Graph` (source/node connections, validation, routes, node adapter) | Implemented |
+| `runtime` | Scheduler, PortEdgeBuffer, node input slots, Source lease, observation arena | Shell / next |
 
-Implemented tests cover common queues, memory/slot lifetime, Job validation and state transitions, JobPool reuse, Completion one-shot semantics, and CpuLane concurrency/closure.
+Tests cover common queues, memory pools, Layout/SlotPool/Slot key lifecycle, Job/JobPool/Completion/CpuLane, port templates, Node concept, static graph construction, and node execution adaptation.
 
 ## Build and test
 
@@ -89,15 +76,16 @@ Each module keeps its interface in `api/<module>/<module>.hpp`, private headers 
 
 ## Roadmap
 
-- **Next**: implement `TaskTemplate`/`NodePlan`/`Graph` compilation and the single-thread `Scheduler` (JoinTable, JobPool, SlotPool, Completion inbox), then connect an end-to-end CpuLane pipeline.
-- **Streaming layer**: fixed-capacity ring buffers with GR-style typed read/write interfaces, record key metadata, consumer cursors, and explicit backpressure policies.
-- **Heterogeneous backends**: CUDA Lane with streams/events, explicit pinned/device transfers, and later NPU adapters.
-- **Observability and code generation**: trace/metrics module and optional C++ graph export.
+- **Next**: implement the minimal single-threaded `Scheduler` — scheduler-owned `PortEdgeBuffer`s, per-node input slot arrays, Source lease auto `DataKey`, real-time `JobPool` assembly submitted to `CpuLane`, Completion routing, and end-to-end tests.
+- **Control and backpressure**: queue-full policies, failure cleanup, deadline/timeout/cancel semantics, invocation-level stop.
+- **Observation and streaming**: latest-snapshot observation arena, Tap/sampling, streaming record sidecar (key/seq), consumer cursors.
+- **Dynamic graphs**: edit graph definitions and rebuild a new Graph / switch versions in the control plane.
+- **Heterogeneous backends**: CUDA Lane (stream/event, pinned/device memory, explicit transfers), later NPU adapters.
 
 ## Documentation
 
-- [docs/DESIGN.md](docs/DESIGN.md) — architecture, execution model, key semantics, memory constraints, and roadmap (English)
-- [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md) — 对应中文版本
+- [docs/DESIGN.md](docs/DESIGN.md) — architecture, graph semantics, port/node model, memory/Slot, scheduler responsibilities, and roadmap (English)
+- [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md) — Chinese version
 
 ## License
 

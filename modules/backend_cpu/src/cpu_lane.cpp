@@ -17,9 +17,8 @@ namespace fluxel::backend_cpu {
 
     namespace {
 
-        // 执行单个 Job：调用内部任务入口、捕获异常、写入 Completion 并通知 sink。
-        // Execute a single Job: call the internal task entry, catch exceptions, write the
-        // Completion, and notify the sink.
+        // 执行单个 Job：调用任务入口、记录结果与时间戳并通知 sink。 Execute a Job: call entry,
+        // record result/timestamps, notify sink.
         void execute_job(execution::Job* job, execution::CompletionSink& sink)
         {
             execution::CompletionResult result;
@@ -51,25 +50,16 @@ namespace fluxel::backend_cpu {
 
     struct CpuLane::State
     {
-        execution::LaneId id = 0;                  ///< Lane 标识。 Lane identifier.
-        execution::CompletionSink* sink = nullptr; ///< 完成通知 sink，非拥有。
-                                                   ///< Completion notification sink; non-owning.
-        std::size_t concurrency = 0;               ///< worker 数 = 容量。
-                                                   ///< Worker count = capacity.
-        common::RingBuffer<execution::Job*> queue; ///< 固定容量任务队列。
-                                                   ///< Fixed-capacity task queue.
-        std::mutex mutex;                 ///< 保护队列、在飞计数与关闭标志。
-                                          ///< Protects queue, in-flight count, closing flag.
-        std::condition_variable cv_work;  ///< worker 等待任务/关闭。
-                                          ///< Workers wait for tasks/shutdown.
-        std::condition_variable cv_done;  ///< drain 等待在飞任务归零。
-                                          ///< drain waits for in-flight tasks to reach zero.
-        std::size_t in_flight = 0;        ///< 已接受但尚未完成通知的任务数。
-                                          ///< Accepted tasks not yet reporting completion.
-        bool closing = false;             ///< 是否已停止接收新任务。
-                                          ///< Whether new tasks are no longer accepted.
-        std::vector<std::thread> workers; ///< worker 线程集合。
-                                          ///< Worker thread collection.
+        execution::LaneId id = 0;
+        execution::CompletionSink* sink = nullptr; ///< 完成 sink，非拥有。 Non-owning sink.
+        std::size_t concurrency = 0;               ///< worker 数 = 容量。 Workers = capacity.
+        common::RingBuffer<execution::Job*> queue;
+        std::mutex mutex; ///< 保护队列、在飞与关闭标志。 Protects queue, in-flight, closing.
+        std::condition_variable cv_work; ///< 等待任务/关闭。 Waits for tasks/shutdown.
+        std::condition_variable cv_done; ///< 等待在飞归零。 Waits for in-flight zero.
+        std::size_t in_flight = 0; ///< 已接受未完成任务。 Accepted, unfinished tasks.
+        bool closing = false;
+        std::vector<std::thread> workers;
 
         State(execution::LaneId lane_id, std::size_t worker_count,
               execution::CompletionSink& completion_sink)
@@ -80,10 +70,7 @@ namespace fluxel::backend_cpu {
         State(const State&) = delete;
         State& operator=(const State&) = delete;
 
-        /**
-         * @brief 停止接收新任务并唤醒所有空闲 worker。
-         *        Stop accepting new tasks and wake all idle workers.
-         */
+        /// 停止接收新任务并唤醒空闲 worker。 Stop accepting tasks and wake idle workers.
         void request_close() noexcept
         {
             {
@@ -96,10 +83,7 @@ namespace fluxel::backend_cpu {
             cv_work.notify_all();
         }
 
-        /**
-         * @brief join 所有已创建的 worker 线程。
-         *        Join all created worker threads.
-         */
+        /// join 所有已创建的 worker 线程。 Join all created worker threads.
         void join_workers() noexcept
         {
             for (std::thread& worker : workers) {
@@ -109,10 +93,7 @@ namespace fluxel::backend_cpu {
             }
         }
 
-        /**
-         * @brief 非阻塞提交校验与入队。
-         *        Non-blocking submission validation and enqueue.
-         */
+        /// 非阻塞校验并入队。 Non-blocking validation and enqueue.
         bool try_submit(execution::Job* job) noexcept
         {
             if (job == nullptr) {
@@ -122,9 +103,8 @@ namespace fluxel::backend_cpu {
             if (task == nullptr || task->fn == nullptr) {
                 return false;
             }
-            // CPU Lane 只接受同步任务；异步提交任务必须交给对应后端 Lane。
-            // The CPU Lane only accepts synchronous tasks; async-submit tasks must go to the
-            // corresponding backend Lane.
+            // CPU Lane 只接受同步任务；异步任务须交给对应后端 Lane。 CPU Lane accepts only sync
+            // tasks; async tasks must use matching backend Lane.
             if (task->mode != execution::ExecutionMode::Sync) {
                 return false;
             }
@@ -142,20 +122,15 @@ namespace fluxel::backend_cpu {
             return true;
         }
 
-        /**
-         * @brief 等待所有已接受任务完成并通知 sink。
-         *        Wait for all accepted tasks to complete and notify the sink.
-         */
+        /// 等待所有已接受任务完成。 Wait for all accepted tasks to complete.
         void drain()
         {
             std::unique_lock<std::mutex> lock(mutex);
             cv_done.wait(lock, [this] { return in_flight == 0; });
         }
 
-        /**
-         * @brief worker 循环：等待任务 → 执行/上报 → 扣减在飞计数。
-         *        Worker loop: wait for a task -> execute/report -> decrement in-flight count.
-         */
+        /// worker 循环：等待、执行上报并扣减在飞计数。 Worker loop: wait, execute/report, decrement
+        /// in-flight.
         void worker_loop()
         {
             for (;;) {
@@ -203,9 +178,8 @@ namespace fluxel::backend_cpu {
                 state->workers.emplace_back([state] { state->worker_loop(); });
             }
         } catch (...) {
-            // 部分线程创建失败：停止并等待已启动线程退出，避免析构期间悬垂。
-            // Some thread creation failed: stop and join already started threads to avoid
-            // dangling references during destruction.
+            // 线程创建失败：关闭并 join 已启动线程，避免悬垂。 Thread creation failed: close and
+            // join started threads to avoid dangling.
             state->request_close();
             state->join_workers();
             throw;

@@ -10,9 +10,23 @@ namespace {
 
     using fluxel::common::BoundedQueue;
     using fluxel::common::BoundedQueueStats;
+    using fluxel::common::DataKey;
+    using fluxel::common::DataKeyHash;
     using fluxel::common::DropPolicy;
     using fluxel::common::Error;
     using fluxel::common::RingBuffer;
+
+    TEST(DataKeyTest, EqualityAndHash)
+    {
+        const DataKey a{7};
+        const DataKey b{7};
+        const DataKey c{8};
+        const DataKeyHash hash;
+        EXPECT_TRUE(a == b);
+        EXPECT_FALSE(a == c);
+        EXPECT_EQ(hash(a), hash(b));
+        EXPECT_NE(hash(a), hash(c));
+    }
 
     TEST(RingBufferTest, RejectsZeroCapacity) { EXPECT_THROW(RingBuffer<int>(0), Error); }
 
@@ -36,8 +50,7 @@ namespace {
         ASSERT_TRUE(ring.pop_front(out));
         EXPECT_EQ(out, 2);
 
-        // 绕回后继续使用剩余尾部空间与最前面的槽位。
-        // Continues using the remaining tail space and the front slots after wrapping around.
+        // 绕回后继续使用剩余尾部空间与前端槽位。 Wraps around and reuses tail and front slots.
         EXPECT_TRUE(ring.push_back(4));
         EXPECT_TRUE(ring.push_back(5));
         ASSERT_TRUE(ring.pop_front(out));
@@ -118,8 +131,7 @@ namespace {
         auto rejected = queue.push(std::move(incoming));
         EXPECT_FALSE(rejected.accepted);
         EXPECT_FALSE(rejected.evicted);
-        EXPECT_EQ(incoming, 20); // 被拒绝时入参不被移走。
-        // The argument is not moved from when the push is rejected.
+        EXPECT_EQ(incoming, 20); // 被拒绝时入参不被移走。 Rejected push leaves argument intact.
         EXPECT_EQ(queue.stats().dropped_newest, 1U);
 
         queue.close();

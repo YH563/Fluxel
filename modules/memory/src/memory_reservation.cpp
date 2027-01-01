@@ -15,15 +15,15 @@ namespace fluxel::memory {
 
     MemoryReservation::~MemoryReservation() { reset(); }
 
-    // 默认移动转移 unique_ptr 所有权，源句柄自动变为空。
-    // Default move transfers unique_ptr ownership and leaves the source handle empty.
+    // 默认移动转移 unique_ptr；源句柄自动变空。 Default move transfers unique_ptr; source becomes
+    // empty.
     MemoryReservation::MemoryReservation(MemoryReservation&& other) noexcept = default;
 
     MemoryReservation& MemoryReservation::operator=(MemoryReservation&& other) noexcept
     {
         if (this != &other) {
-            // 覆盖前先归还当前持有的内存，再接管源状态。
-            // Release currently held memory before overwriting, then take over the source state.
+            // 覆盖前先归还当前内存，再接管源状态。 Release current memory before taking over source
+            // state.
             reset();
             state_ = std::move(other.state_);
         }
@@ -57,8 +57,8 @@ namespace fluxel::memory {
     void MemoryReservation::reset() noexcept
     {
         if (state_) {
-            // 先归还底层内存，再销毁元数据；reset 后 valid() 为 false。
-            // Return underlying memory first, then destroy metadata; valid() is false after reset.
+            // 先归还底层内存再销毁元数据；reset 后 valid() 为 false。 Return memory before dropping
+            // metadata; valid() false after reset.
             if (state_->pool != nullptr && state_->data != nullptr) {
                 state_->pool->release(state_->data, state_->size, state_->alignment);
             }

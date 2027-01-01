@@ -39,8 +39,7 @@ namespace {
         EXPECT_EQ(completion.result().started, t0);
         EXPECT_EQ(completion.result().completed, t1);
 
-        // 重复 fire 被忽略，不覆盖已写入的结果。
-        // Duplicate fire calls are ignored and do not overwrite the result already written.
+        // 重复 fire 被忽略，不覆盖已写入结果。 Duplicate fire is ignored; result unchanged.
         EXPECT_FALSE(
             completion.fire(make_result(CompletionStatus::Failed, "late failure", t0, t1)));
         EXPECT_TRUE(completion.fired());
@@ -63,8 +62,8 @@ namespace {
         completion.reset();
         EXPECT_FALSE(completion.fired());
 
-        // 复位后可再次触发，旧时间戳/错误不残留。
-        // After reset, it can fire again without stale timestamps or errors.
+        // 复位后可再次触发，旧时间戳与错误不残留。
+        // After reset it can fire again without stale timestamps or errors.
         const auto t2 = t1 + std::chrono::milliseconds(1);
         const auto t3 = t2 + std::chrono::milliseconds(1);
         EXPECT_TRUE(completion.fire(make_result(CompletionStatus::Success, "", t2, t3)));
@@ -108,9 +107,8 @@ namespace {
         EXPECT_EQ(winners.load(), 1);
         ASSERT_TRUE(completion.fired());
 
-        // 最终结果必须来自唯一获胜的那次 fire，且字段彼此一致。
-        // The final result must come from the single winning fire call with mutually consistent
-        // fields.
+        // 最终结果来自唯一获胜的 fire，且字段彼此一致。
+        // Final result comes from the single winning fire with consistent fields.
         bool matched = false;
         const CompletionResult& result = completion.result();
         for (int i = 0; i < thread_count; ++i) {

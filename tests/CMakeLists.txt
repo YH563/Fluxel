@@ -41,3 +41,21 @@ target_link_libraries(test_cpu_lane PRIVATE fluxel::backend_cpu GTest::gtest_mai
 fluxel_enable_warnings(test_cpu_lane)
 
 add_test(NAME test_cpu_lane COMMAND test_cpu_lane)
+
+add_executable(test_port test_port.cpp)
+target_link_libraries(test_port PRIVATE fluxel::graph GTest::gtest_main)
+fluxel_enable_warnings(test_port)
+
+add_test(NAME test_port COMMAND test_port)
+
+add_executable(test_node test_node.cpp)
+target_link_libraries(test_node PRIVATE fluxel::graph GTest::gtest_main)
+fluxel_enable_warnings(test_node)
+
+add_test(NAME test_node COMMAND test_node)
+
+add_executable(test_graph test_graph.cpp)
+target_link_libraries(test_graph PRIVATE fluxel::graph fluxel::buffer fluxel::execution GTest::gtest_main)
+fluxel_enable_warnings(test_graph)
+
+add_test(NAME test_graph COMMAND test_graph)

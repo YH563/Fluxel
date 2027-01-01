@@ -1,5 +1,4 @@
 add_library(fluxel_memory STATIC
-    src/slot_layout.cpp
     src/memory_reservation.cpp
     src/memory_pool.cpp
 )

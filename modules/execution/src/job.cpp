@@ -10,21 +10,17 @@ namespace fluxel::execution {
 
     namespace {
 
-        // 判断两个句柄是否指向同一池内同一物理槽位；不依赖数据地址，空布局槽位同样有效。
-        // Determine whether two handles refer to the same physical slot in the same pool; does
-        // not rely on data addresses, and empty-layout slots are also valid.
+        // 同池同物理槽位；不依赖地址，空布局有效。 Same pool/slot; address-independent, empty safe.
         bool same_physical_slot(const Slot& lhs, const Slot& rhs)
         {
             if (!lhs.valid() || !rhs.valid()) {
                 return false;
             }
-            return &lhs.layout() == &rhs.layout() && lhs.class_id() == rhs.class_id() &&
+            return &lhs.layout() == &rhs.layout() && lhs.layout_id() == rhs.layout_id() &&
                    lhs.id() == rhs.id();
         }
 
-        // 校验端口绑定按 port_index 0..N-1 稠密有序且每个槽位有效。
-        // Validate that port bindings are dense and ordered by port_index 0..N-1, and that
-        // every slot is valid.
+        // 端口稠密有序、槽位有效。 Ports dense/ordered and slots valid.
         void validate_port_bindings(std::span<const JobPortBinding> bindings, const char* kind)
         {
             for (std::size_t i = 0; i < bindings.size(); ++i) {
@@ -39,17 +35,14 @@ namespace fluxel::execution {
             }
         }
 
-        // 校验输入/输出端口规则与槽位重叠规则（v1 禁 in-place）。
-        // Validate input/output port rules and slot overlap rules (v1 forbids in-place).
+        // 校验端口与槽位规则（v1 禁 in-place）。 Validate port and slot rules (v1 no in-place).
         void validate_bindings(std::span<const JobPortBinding> inputs,
                                std::span<const JobPortBinding> outputs)
         {
             validate_port_bindings(inputs, "input");
             validate_port_bindings(outputs, "output");
 
-            // 输出槽位是单写者目标，互相之间不得重复，也不得与输入槽位重叠。
-            // Output slots are single-writer targets; they must not repeat among themselves or
-            // overlap input slots.
+            // 输出单写者，不重复、不与输入重叠。 Output single-writer; no dup/input overlap.
             for (std::size_t i = 0; i < outputs.size(); ++i) {
                 for (std::size_t j = 0; j < i; ++j) {
                     if (same_physical_slot(outputs[i].slot, outputs[j].slot)) {
@@ -65,8 +58,6 @@ namespace fluxel::execution {
             }
         }
 
-        // 校验任务描述可用。
-        // Validate that the task descriptor is usable.
         void validate_task(const TaskDescriptor* task)
         {
             if (task == nullptr || task->fn == nullptr) {
@@ -78,10 +69,10 @@ namespace fluxel::execution {
 
     Job::Job() noexcept = default;
 
-    Job::Job(JobId id, JobKey key, const TaskDescriptor* task, std::uint64_t node_id,
+    Job::Job(JobId id, const TaskDescriptor* task, std::uint64_t node_id,
              std::vector<JobPortBinding> inputs, std::vector<JobPortBinding> outputs,
              std::chrono::steady_clock::time_point created_at)
-        : id_(id), key_(key), task_(task), node_id_(node_id), inputs_(std::move(inputs)),
+        : id_(id), task_(task), node_id_(node_id), inputs_(std::move(inputs)),
           outputs_(std::move(outputs))
     {
         if (!id_.valid()) {
@@ -94,7 +85,7 @@ namespace fluxel::execution {
 
     Job::~Job() = default;
 
-    void Job::reset(JobId id, JobKey key, const TaskDescriptor* task, std::uint64_t node_id,
+    void Job::reset(JobId id, const TaskDescriptor* task, std::uint64_t node_id,
                     std::span<const JobPortBinding> inputs, std::span<const JobPortBinding> outputs,
                     std::chrono::steady_clock::time_point created_at)
     {
@@ -104,9 +95,7 @@ namespace fluxel::execution {
         validate_task(task);
         validate_bindings(inputs, outputs);
 
-        // 先清空旧绑定释放旧槽位引用，再原地复制新绑定（clear + reserve 保留 vector 容量）。
-        // Clear old bindings first to release old slot references, then copy new bindings
-        // in-place (clear + reserve retains vector capacity).
+        // 先清空旧绑定再原地复制，保留容量。 Clear old bindings, copy new in place, keep capacity.
         inputs_.clear();
         outputs_.clear();
         inputs_.reserve(inputs.size());
@@ -118,7 +107,6 @@ namespace fluxel::execution {
             outputs_.push_back(JobPortBinding{binding.port_index, binding.slot});
         }
         id_ = id;
-        key_ = key;
         task_ = task;
         node_id_ = node_id;
         completion_.reset();
@@ -130,12 +118,10 @@ namespace fluxel::execution {
 
     void Job::clear() noexcept
     {
-        // 释放全部槽位引用，但保留 vector/string 容量供下次复用。
-        // Release all slot references while retaining vector/string capacity for the next reuse.
+        // 释放槽位引用，保留 vector/string 容量。 Release slot refs; keep vector/string capacity.
         inputs_.clear();
         outputs_.clear();
         id_ = JobId{};
-        key_ = JobKey{};
         task_ = nullptr;
         node_id_ = 0;
         completion_.reset();
@@ -145,8 +131,6 @@ namespace fluxel::execution {
     }
 
     JobId Job::id() const noexcept { return id_; }
-
-    JobKey Job::key() const noexcept { return key_; }
 
     const TaskDescriptor* Job::task() const noexcept { return task_; }
 

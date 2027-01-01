@@ -19,14 +19,13 @@ namespace {
 
     using fluxel::backend_cpu::CpuLane;
     using namespace fluxel::execution;
+    using fluxel::buffer::LayoutId;
+    using fluxel::buffer::LayoutRegionSpec;
     using fluxel::buffer::Slot;
-    using fluxel::buffer::SlotClassId;
-    using fluxel::buffer::SlotClassSpec;
     using fluxel::buffer::SlotPool;
-    using fluxel::memory::BufferSpec;
     using fluxel::memory::HostMemoryPool;
+    using fluxel::memory::Layout;
     using fluxel::memory::MemoryLocation;
-    using fluxel::memory::SlotLayout;
 
     class RecordingSink final : public CompletionSink
     {
@@ -70,18 +69,19 @@ namespace {
         return true;
     }
 
-    SlotLayout make_host_layout(std::size_t bytes, std::size_t alignment = 16)
+    Layout make_host_layout(std::size_t bytes, std::size_t alignment = 16)
     {
-        return SlotLayout({BufferSpec{"data", bytes, alignment, MemoryLocation::Host}});
+        return Layout{bytes, alignment, MemoryLocation::Host};
     }
 
     class CpuLaneTestFixture : public ::testing::Test
     {
     protected:
         HostMemoryPool memory_pool;
-        SlotLayout layout = make_host_layout(64);
-        SlotPool slot_pool{memory_pool, std::vector<SlotClassSpec>{SlotClassSpec{layout, 16}}};
-        SlotClassId class_id = *slot_pool.find_class(layout);
+        Layout layout = make_host_layout(64);
+        SlotPool slot_pool{memory_pool,
+                           std::vector<LayoutRegionSpec>{LayoutRegionSpec{layout, 16}}};
+        LayoutId class_id = *slot_pool.find_layout(layout);
 
         Slot acquire() { return slot_pool.try_acquire(class_id); }
     };
@@ -89,7 +89,6 @@ namespace {
     struct WriteState
     {
         int value = 0;
-        JobKey seen_key{};
         JobId seen_id{};
         bool saw_input = false;
     };
@@ -97,7 +96,6 @@ namespace {
     TaskResult write_task(Job& job, void* raw_state)
     {
         auto* state = static_cast<WriteState*>(raw_state);
-        state->seen_key = job.key();
         state->seen_id = job.id();
         if (job.inputs().size() != 1 || job.outputs().size() != 1) {
             return TaskResult::fail("bad port count");
@@ -176,8 +174,7 @@ namespace {
         Slot output = acquire();
         ASSERT_TRUE(input.valid());
         ASSERT_TRUE(output.valid());
-        Job job(JobId{9}, JobKey{42}, &descriptor, 5,
-                std::vector<JobPortBinding>{{0, std::move(input)}},
+        Job job(JobId{9}, &descriptor, 5, std::vector<JobPortBinding>{{0, std::move(input)}},
                 std::vector<JobPortBinding>{{0, std::move(output)}});
 
         ASSERT_TRUE(lane.try_submit(&job));
@@ -194,7 +191,6 @@ namespace {
         ASSERT_GE(output_bytes.size(), sizeof(int));
         std::memcpy(&written, output_bytes.data(), sizeof(int));
         EXPECT_EQ(written, 1234);
-        EXPECT_EQ(state.seen_key, JobKey{42});
         EXPECT_EQ(state.seen_id, JobId{9});
         EXPECT_TRUE(state.saw_input);
 
@@ -209,8 +205,8 @@ namespace {
         CpuLane lane(LaneId{1}, 2, sink);
         TaskDescriptor throw_descriptor{&throwing_task, nullptr, ExecutionMode::Sync};
         TaskDescriptor fail_descriptor{&failing_task, nullptr, ExecutionMode::Sync};
-        Job first(JobId{1}, JobKey{1}, &throw_descriptor, 0, {}, {});
-        Job second(JobId{2}, JobKey{2}, &fail_descriptor, 0, {}, {});
+        Job first(JobId{1}, &throw_descriptor, 0, {}, {});
+        Job second(JobId{2}, &fail_descriptor, 0, {}, {});
 
         ASSERT_TRUE(lane.try_submit(&first));
         ASSERT_TRUE(lane.try_submit(&second));
@@ -240,12 +236,12 @@ namespace {
         EXPECT_FALSE(lane.try_submit(nullptr));
 
         TaskDescriptor async_descriptor{&failing_task, nullptr, ExecutionMode::AsyncSubmit};
-        Job async_job(JobId{1}, JobKey{1}, &async_descriptor, 0, {}, {});
+        Job async_job(JobId{1}, &async_descriptor, 0, {}, {});
         EXPECT_FALSE(lane.try_submit(&async_job));
         EXPECT_FALSE(async_job.completion().fired());
 
         TaskDescriptor sync_descriptor{&failing_task, nullptr, ExecutionMode::Sync};
-        Job sync_job(JobId{2}, JobKey{2}, &sync_descriptor, 0, {}, {});
+        Job sync_job(JobId{2}, &sync_descriptor, 0, {}, {});
         ASSERT_TRUE(lane.try_submit(&sync_job));
         ASSERT_TRUE(sink.wait_for(1, std::chrono::milliseconds(2000)));
         EXPECT_TRUE(sync_job.completion().fired());
@@ -265,9 +261,9 @@ namespace {
         Gate gate;
         GateContext gate_context{&gate};
         TaskDescriptor descriptor{&gated_task, &gate_context, ExecutionMode::Sync};
-        Job first(JobId{1}, JobKey{1}, &descriptor, 0, {}, {});
-        Job second(JobId{2}, JobKey{2}, &descriptor, 0, {}, {});
-        Job third(JobId{3}, JobKey{3}, &descriptor, 0, {}, {});
+        Job first(JobId{1}, &descriptor, 0, {}, {});
+        Job second(JobId{2}, &descriptor, 0, {}, {});
+        Job third(JobId{3}, &descriptor, 0, {}, {});
 
         ASSERT_TRUE(lane.try_submit(&first));
         ASSERT_TRUE(lane.try_submit(&second));
@@ -286,8 +282,7 @@ namespace {
         EXPECT_EQ(second.completion().result().status, CompletionStatus::Success);
         EXPECT_EQ(gate.finished.load(), 2);
 
-        lane.drain(); // 确保在飞计数归零后再提交第三个。
-        // Ensure the in-flight count returns to zero before submitting the third job.
+        lane.drain(); // 确保在飞归零后再提交第三个。 Ensure in-flight zero before third job.
         ASSERT_TRUE(lane.try_submit(&third));
         ASSERT_TRUE(sink.wait_for(3, std::chrono::milliseconds(2000)));
         EXPECT_TRUE(third.completion().fired());
@@ -304,9 +299,9 @@ namespace {
         Gate gate;
         GateContext gate_context{&gate};
         TaskDescriptor descriptor{&gated_task, &gate_context, ExecutionMode::Sync};
-        Job first(JobId{1}, JobKey{1}, &descriptor, 0, {}, {});
-        Job second(JobId{2}, JobKey{2}, &descriptor, 0, {}, {});
-        Job third(JobId{3}, JobKey{3}, &descriptor, 0, {}, {});
+        Job first(JobId{1}, &descriptor, 0, {}, {});
+        Job second(JobId{2}, &descriptor, 0, {}, {});
+        Job third(JobId{3}, &descriptor, 0, {}, {});
 
         ASSERT_TRUE(lane.try_submit(&first));
         ASSERT_TRUE(lane.try_submit(&second));
