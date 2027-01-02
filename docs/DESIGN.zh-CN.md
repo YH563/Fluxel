@@ -22,16 +22,17 @@ Fluxel 是一个以调度器为核心、面向实时/边缘异构执行资源的
 
 已实现：
 
-- `common`：`Error`、`DropPolicy`、`RingBuffer<T>`、`BoundedQueue<T>`、`DataKey`/`DataKeyHash`。
+- `common`：`Error`、`DropPolicy`、`RingBuffer<T>`、`BoundedQueue<T>`（含 `wait_for_item()`）、`DataKey`/`DataKeyHash`。
 - `memory`：`ByteSpan`/`TypedSpan`、`Layout`/`layout_of<T>()`、`MemoryPool`/`HostMemoryPool`、`MemoryReservation`。
 - `buffer`：`LayoutId`、`LayoutRegionSpec`、共享 `Slot`（key 元数据）、按 layout 区域管理的 `SlotPool`。
 - `execution`：`JobId`、`TaskResult`、`TaskDescriptor`、`Completion`、`Job`、`JobPool`、`Lane`。
-- `backend_cpu`：`CpuLane` 固定 worker 线程池。
+- `backend_cpu`：`CpuLane` 固定 worker 线程池；完成通知前释放准入计数并用 `notifying` 保证 `drain()` 等待通知完成。
 - `graph`：端口模板、`Node` concept、静态 `Graph`（Source/节点/端口连接、校验、路由、类型化执行适配器）。
+- `runtime`：单线程 `Scheduler`、`SchedulerInbox`、边队列、输入槽位、源提交、expected-key 对齐、fanout 路由、失败与停止清理；纯调度闭环与端到端测试已完成。
 
-壳模块（下一步）：
+规划中：
 
-- `runtime`：单线程调度器、边缓冲队列、节点输入槽位、Source 租约、Completion inbox 与观测区。
+- 观测/性能分析钩子、多 Lane 前端、控制与超时取消、动态图与异构后端；`benchmarks/` 提供可选 Release 基准程序。
 
 ## 3. 图语义与静态 Graph
 
@@ -101,7 +102,7 @@ struct MyNode
 
 ## 5. Key 与 Slot 语义
 
-- `DataKey { uint64_t value }`：仅相等语义和哈希，不表示顺序，不提供比较。
+- `DataKey { uint64_t value }`：公开接口提供相等和哈希；单源自动分配保证 `value` 单调递增，调度器内部按 `value` 比较新旧 key。
 - **单源自动 key**：Source 每次提交数据时，调度器分配下一个单调 `DataKey`；内部节点输出默认透传输入 key。
 - **key 强绑定 Slot**：`Slot` 元数据保存 `DataKey` 与 `key_bound`；`bind_key()` 只能绑定一次，发布后不可变；槽位归还/复用时清空 key。
 - `Job` 不保存 key；`PortEdgeBuffer`、节点输入槽位、Job 输入/输出绑定都只持有 Slot 句柄。
@@ -136,38 +137,43 @@ SlotPool
 - 生命周期：`Ready → Running → Completed/Failed`，未执行可 `Canceled`；终态后由调度器处理输出、释放引用并回收到 `JobPool`。
 - 失败时不发布输出；成功时输出 Slot 句柄按路由复制到下游端口边队列（扇出共享 payload/key）。
 - **Completion**：内嵌在 Job 中的一次性结果信封；Lane 真实完成时填写时间戳与结果并通过 `CompletionSink::notify(Job*)` 通知调度器。
-- **Lane / CpuLane**：非阻塞 `try_submit(Job*)`、`close()`、`drain()`；被接受 Job 恰好完成上报一次；通知后 Lane 不再访问 Job。`CpuLane` 用固定 worker 池执行同步任务。Job 必须由调度器保持存活到完成事件处理完。
+- **Lane / CpuLane**：非阻塞 `try_submit(Job*)`、`close()`、`drain()`；被接受 Job 恰好完成上报一次；通知后 Lane 不再访问 Job。`CpuLane` 用固定 worker 池执行同步任务，执行完成后先释放准入计数再通知，并用 `notifying` 计数保证 `drain()` 返回时通知已完成。Job 必须由调度器保持存活到完成事件处理完。
 
-## 8. 调度器职责与运行时状态（下一步）
+## 8. 调度器实现（纯调度部分已实现）
 
-调度器单线程持有全部运行时状态，不共享资源给其他调度器实例：
+`runtime` 提供 `Scheduler` 与 `SchedulerInbox`，没有额外的 Config / SourceLease / 回调对象。调度器单线程持有全部运行时状态：
 
 ```text
 Scheduler
-  ├─ 每个输入端口一个 PortEdgeBuffer：固定深度 Slot 句柄 FIFO（深度来自 InputPortInfo）
-  ├─ 节点运行时：
-  │    ├─ input_slots[port_count]（当前待汇合的 Slot 句柄）
-  │    ├─ filled_count / pending_key / busy / active_job
-  ├─ SourceLease：reserve(layout) → 写 payload → commit() 自动 DataKey + bind_key + 入队
-  ├─ CompletionInbox（线程安全）
-  └─ JobPool / SlotPool / Lane 引用
+  ├─ nodes_[NodeId]           紧凑节点表：id、TaskDescriptor、输入端口号数组、输出路由大表
+  ├─ edges_[PortId]           每个输入端口一条定长环形边队列（包装 common::RingBuffer<Slot>）
+  ├─ input_slots_[PortId]     每个输入端口一个 Slot 输入槽位
+  ├─ expected_key_[NodeId]    每个节点当前期望 key（0 表示未初始化）
+  ├─ active_job_[NodeId] / phase_[NodeId]  在途 Job 与阶段（Idle/WaitingLane/Running/Publishing）
+  ├─ output_layouts_[OutPortId] 输出 Slot 的 LayoutId
+  ├─ pending_sources_         待发布源提交的定长队列
+  └─ SchedulerInbox           跨线程完成/源提交事件队列
 ```
 
-调度循环：
+- 全局输入端口号即边号，按节点顺序稠密分配；`edges_` 与 `input_slots_` 共用下标。输出端口独立稠密编号，路由表为扁平的“输出端口 → 目标输入端口数组”，支持 fanout。
+- 所有定长运行时数组使用 `std::unique_ptr<T[]>`；跨节点引用存下标；`TaskDescriptor::node_state` 与 `Job*` 是现有接口要求的非拥有指针。
+- **SchedulerInbox**：基于 `common::BoundedQueue<Event>` 的跨线程入口，事件分为完成（`Job*`）和源提交（`Slot`）；worker 只入队唤醒，源生产者通过 `commit_source()` 投递。总容量为完成上限加源容量，满时非阻塞拒绝；调度线程用 `try_pop()` 取事件，用 `wait_for_item()` 阻塞等待。
+- **源提交**：`acquire_source_slot()` 从 `SlotPool` 申请源 layout 槽位并写入 payload，`commit_source()` 投递 inbox；调度线程分配单调 `DataKey`、`bind_key()`，待所有源目标边队列都有空位后一次性推入句柄（`pending_sources_` 保持提交顺序）。当前源写入 SlotPool 仍有一次拷贝，外部共享内存零拷贝入口未实现。
+- **节点取数与 key 对齐**：仅节点 `Idle` 时从边队列队头取数进入输入槽位；节点 `WaitingLane/Running/Publishing` 时队首留在边队列。首次收数初始化 `expected_key`；相等则入槽；旧 key 丢弃；新 key 提升 `expected_key` 并释放该节点槽位中更旧的 Slot。
+- **派发**：所有输入槽位就绪且 key 相同时，按输出端口依次申请输出 Slot 并绑定当前 key；用复用的 scratch 绑定数组从 `JobPool` 申请 Job；成功后清空输入槽位、`expected_key = key + 1`、进入 `WaitingLane` 并立即尝试 `lane.try_submit()`；提交成功后才 `mark_running()` 并转 `Running`。
+- **完成与路由**：成功完成时，先检查该节点所有输出路由的目标边队列都有空位，再一次性把输出 Slot 句柄拷入目标队列（fanout 只增加引用计数、共享 payload）；任一目标满则进入 `Publishing` 等待重试；路由完成才 `mark_completed()`、回收 Job、清空 `active_job`。失败时 `mark_failed()` 并进入最小 fail-fast：停止派发、清理输入和边队列，等待在途 Job 完成并抑制输出。
+- **停止**：`stop()` 幂等：停止源接入 -> `lane.close()` -> `lane.drain()` -> 处理残留完成事件（未派发 Job 置 `Canceled`，已运行 Job 抑制输出后回收）-> 释放全部边队列、输入槽位、待发布源与 Job。
+- **驱动**：提供非阻塞 `pump()` 与 `run_until_idle()`；暂未实现后台调度线程、回调式完成处理和多 Lane 前端。
 
-1. Source/上游完成 → 按端口 `routes` 把 Slot 句柄复制 push 到目标端口边缓冲；
-2. 节点不 busy 时，从各输入端口队头检查 key 是否匹配 `pending_key` 后 pop 到输入槽位；
-3. 所有输入端口同 key 填满 → 按输出端口 layout 从 `SlotPool` acquire 输出 Slot、绑定同 key → 从 `JobPool` 实时组装 Job → 提交 Lane；
-4. Completion → 成功按路由发布输出；失败释放输出；回收 Job，清 busy，继续下一个 key；
-5. 队列满默认 `RejectNew`，不阻塞调度线程；资源/队列等待由后续策略处理。
-
-超时/取消职责分层：
+超时/取消职责分层（后续接入）：
 
 - 调度器：调度级取消/超时（Invocation 停止、等待超时、运行中逻辑取消并抑制输出）；
 - Lane/后端：能否真正中断执行（同步 CPU 任务不可抢占；异步后端可选 cancel）；
 - 节点/上层：业务内部超时、反馈逻辑与何时取消的策略。
 
 ## 9. 观测与流式方向（规划中）
+
+当前纯调度已实现；以下观测/性能钩子将在下一阶段接入调度流转点：
 
 - **观测区**：独立于 `SlotPool` 的固定区域，按通道只保留最新摘要快照（双缓冲 + 版本/`KeyStamp`），外部读取无背压；payload 采样通过显式 Tap；历史事件走有界 Trace。
 - **流式缓冲**：固定容量记录环，每条记录带 key/seq sidecar；消费者游标、溢出策略；仍在设计中，不进入当前 Slot 队列模型。
@@ -183,16 +189,16 @@ Scheduler
 | `execution` | Job、JobPool、Completion、Lane 契约、任务结果 |
 | `backend_cpu` | CPU Lane 实现 |
 | `graph` | 端口模板、Node concept、静态 `Graph` 构建/校验/路由/适配器 |
-| `runtime` | 调度器、边缓冲、节点输入槽位、Source 租约、观测区 |
+| `runtime` | 单线程调度器、SchedulerInbox、边队列、输入槽位、源提交、fanout 路由、失败/停止清理 |
 
 依赖方向：`common`/`memory` 为基础；`buffer` 依赖 `memory`/`common`；`execution` 依赖 `buffer`/`memory`/`common`；`backend_cpu` 依赖 `execution`；`graph` 依赖 `memory`/`execution`/`common`；`runtime` 组合 `graph`/`buffer`/`execution`/后端。
 
 ## 11. 路线
 
-1. **已完成**：基础原语、`DataKey` 与 Slot key 绑定、Job 去 key、`Layout`/`SlotPool` 重构、端口模板、Node concept、静态图。
-2. **调度器最小闭环**：PortEdgeBuffer、节点输入槽位数组、Source 租约、JobPool/CpuLane 实时组装与路由、端到端测试。
-3. **控制与异常**：队列满/背压、判定失败清理、Invocation 级取消、deadline/超时。
-4. **观测与流式**：观测区/Tap、流式记录缓冲与消费者游标。
+1. **已完成**：基础原语、`DataKey` 与 Slot key 绑定、Job 去 key、`Layout`/`SlotPool` 重构、端口模板、Node concept、静态图、单线程调度器闭环与端到端测试。
+2. **控制与异常**：完整队列满/背压策略、Invocation 级取消、deadline/超时。
+3. **观测与性能分析**：Trace 事件环、错误记录、聚合统计、最新快照观测区/Tap；当前流转插入点已确定。
+4. **Lane 前端与执行优化**：多 Lane 按能力/模式路由、批量提交/完成通知、静态线性链融合。
 5. **动态化**：图定义编辑后重建新 Graph、多版本安全切换（控制面）。
 6. **异构后端**：CUDA Lane（stream/event、pinned/device 内存、显式传输），后续 NPU。
 

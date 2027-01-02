@@ -283,6 +283,13 @@ namespace fluxel::common {
             return popped;
         }
 
+        /// 阻塞直到队列非空或已关闭（不弹出）。 Blocks until non-empty or closed (no pop).
+        void wait_for_item()
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            not_empty_.wait(lock, [this] { return !ring_.empty() || closed_; });
+        }
+
         /// 等待出队；关闭且排空后返回 false。 Wait to pop; false once closed and drained.
         bool pop_for(T& out, std::chrono::steady_clock::duration timeout)
         {

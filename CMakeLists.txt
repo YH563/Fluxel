@@ -27,6 +27,11 @@ add_subdirectory(modules/execution)
 add_subdirectory(modules/backend_cpu)
 add_subdirectory(modules/runtime)
 
+option(FLUXEL_BUILD_BENCHMARKS "Build benchmark executables" OFF)
+if(FLUXEL_BUILD_BENCHMARKS)
+    add_subdirectory(benchmarks)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)

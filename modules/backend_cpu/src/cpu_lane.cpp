@@ -17,9 +17,9 @@ namespace fluxel::backend_cpu {
 
     namespace {
 
-        // 执行单个 Job：调用任务入口、记录结果与时间戳并通知 sink。 Execute a Job: call entry,
-        // record result/timestamps, notify sink.
-        void execute_job(execution::Job* job, execution::CompletionSink& sink)
+        // 执行单个 Job：调用任务入口并记录结果与时间戳（不上报）。 Run a Job: call entry, record
+        // result/timestamps (no notify).
+        execution::CompletionResult execute_job(execution::Job* job)
         {
             execution::CompletionResult result;
             result.started = std::chrono::steady_clock::now();
@@ -40,10 +40,7 @@ namespace fluxel::backend_cpu {
                 result.error = "unknown exception in CPU task";
             }
             result.completed = std::chrono::steady_clock::now();
-
-            if (job->completion().fire(std::move(result))) {
-                sink.notify(job);
-            }
+            return result;
         }
 
     } // namespace
@@ -58,6 +55,7 @@ namespace fluxel::backend_cpu {
         std::condition_variable cv_work; ///< 等待任务/关闭。 Waits for tasks/shutdown.
         std::condition_variable cv_done; ///< 等待在飞归零。 Waits for in-flight zero.
         std::size_t in_flight = 0; ///< 已接受未完成任务。 Accepted, unfinished tasks.
+        std::size_t notifying = 0; ///< 已执行完、正在通知 sink。 Executed, notifying sink.
         bool closing = false;
         std::vector<std::thread> workers;
 
@@ -126,7 +124,7 @@ namespace fluxel::backend_cpu {
         void drain()
         {
             std::unique_lock<std::mutex> lock(mutex);
-            cv_done.wait(lock, [this] { return in_flight == 0; });
+            cv_done.wait(lock, [this] { return in_flight == 0 && notifying == 0; });
         }
 
         /// worker 循环：等待、执行上报并扣减在飞计数。 Worker loop: wait, execute/report, decrement
@@ -149,15 +147,29 @@ namespace fluxel::backend_cpu {
                     }
                 }
 
-                execute_job(job, *sink);
-
+                const bool fired = job->completion().fire(execute_job(job));
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     if (in_flight > 0) {
                         --in_flight;
                     }
-                    if (in_flight == 0) {
+                    if (fired) {
+                        ++notifying;
+                    }
+                    if (in_flight == 0 && notifying == 0) {
                         cv_done.notify_all();
+                    }
+                }
+                if (fired) {
+                    sink->notify(job);
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        if (notifying > 0) {
+                            --notifying;
+                        }
+                        if (in_flight == 0 && notifying == 0) {
+                            cv_done.notify_all();
+                        }
                     }
                 }
             }

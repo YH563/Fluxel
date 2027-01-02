@@ -59,3 +59,9 @@ target_link_libraries(test_graph PRIVATE fluxel::graph fluxel::buffer fluxel::ex
 fluxel_enable_warnings(test_graph)
 
 add_test(NAME test_graph COMMAND test_graph)
+
+add_executable(test_runtime test_runtime.cpp)
+target_link_libraries(test_runtime PRIVATE fluxel::runtime fluxel::backend_cpu fluxel::graph fluxel::buffer fluxel::execution fluxel::memory fluxel::common GTest::gtest_main)
+fluxel_enable_warnings(test_runtime)
+
+add_test(NAME test_runtime COMMAND test_runtime)

@@ -22,16 +22,17 @@ Core principles:
 
 Implemented:
 
-- `common`: `Error`, `DropPolicy`, `RingBuffer<T>`, `BoundedQueue<T>`, `DataKey`/`DataKeyHash`.
+- `common`: `Error`, `DropPolicy`, `RingBuffer<T>`, `BoundedQueue<T>` (including `wait_for_item()`), `DataKey`/`DataKeyHash`.
 - `memory`: `ByteSpan`/`TypedSpan`, `Layout`/`layout_of<T>()`, `MemoryPool`/`HostMemoryPool`, `MemoryReservation`.
 - `buffer`: `LayoutId`, `LayoutRegionSpec`, shared `Slot` (key metadata), layout-region `SlotPool`.
 - `execution`: `JobId`, `TaskResult`, `TaskDescriptor`, `Completion`, `Job`, `JobPool`, `Lane`.
-- `backend_cpu`: `CpuLane` fixed worker pool.
+- `backend_cpu`: `CpuLane` fixed worker pool; admission is released before notification and a `notifying` counter keeps `drain()` waiting for notification completion.
 - `graph`: port templates, `Node` concept, static `Graph` (source/node/port connections, validation, routes, typed execution adapter).
+- `runtime`: single-threaded `Scheduler`, `SchedulerInbox`, edge queues, input slots, source commit, expected-key alignment, fan-out routing, failure/stop cleanup; the pure scheduling loop and end-to-end tests are complete.
 
-Shell module (next):
+Planned:
 
-- `runtime`: single-threaded scheduler, port-edge buffers, node input slots, Source lease, Completion inbox, and observation arena.
+- observation/profiling hooks, multi-lane frontend, control/timeout/cancel semantics, dynamic graphs, and heterogeneous backends; `benchmarks/` provides opt-in Release benchmarks.
 
 ## 3. Graph semantics and static Graph
 
@@ -101,7 +102,7 @@ A node instance is an ordinary callable/functor:
 
 ## 5. Key and Slot semantics
 
-- `DataKey { uint64_t value }`: equality and hashing only; no ordering or comparison operators.
+- `DataKey { uint64_t value }`: the public API provides equality and hashing; single-source auto-assignment makes `value` monotonically increasing, and the scheduler compares values internally for stale/gapped keys.
 - **Single-source automatic key**: the scheduler assigns the next monotonic `DataKey` when the Source commits data; internal node outputs pass through the input key by default.
 - **Key strongly bound to Slot**: `Slot` metadata stores `DataKey` and `key_bound`; `bind_key()` may succeed once and is immutable after publication; slot return/reuse clears the key.
 - `Job` stores no key; `PortEdgeBuffer`s, node input slots, and Job input/output bindings carry only Slot handles.
@@ -136,38 +137,43 @@ SlotPool
 - Lifecycle: `Ready → Running → Completed/Failed`; `Canceled` before execution. After terminal handling the scheduler routes outputs, releases references, and returns the Job to `JobPool`.
 - Failed Jobs publish no output. On success, output Slot handles are copied to downstream port-edge queues according to routes (fan-out shares payload/key).
 - **Completion**: one-shot result envelope embedded in the Job; a Lane writes timestamps/result on actual completion and notifies the scheduler through `CompletionSink::notify(Job*)`.
-- **Lane / CpuLane**: non-blocking `try_submit(Job*)`, `close()`, `drain()`; accepted Jobs report exactly once; a Lane must not access a Job after notifying. `CpuLane` runs synchronous tasks on a fixed worker pool. The scheduler keeps each Job alive until its completion event is processed.
+- **Lane / CpuLane**: non-blocking `try_submit(Job*)`, `close()`, `drain()`; accepted Jobs report exactly once; a Lane must not access a Job after notifying. `CpuLane` runs synchronous tasks on a fixed worker pool and releases admission before notifying, with a `notifying` counter so `drain()` returns only after notifications complete. The scheduler keeps each Job alive until its completion event is processed.
 
-## 8. Scheduler responsibilities and runtime state (next)
+## 8. Scheduler implementation (pure scheduling implemented)
 
-The scheduler owns all runtime state on a single thread; separate scheduler instances share no resources:
+`runtime` provides `Scheduler` and `SchedulerInbox`; there are no extra Config / SourceLease / callback objects. The scheduler owns all runtime state on one thread:
 
 ```text
 Scheduler
-  ├─ one PortEdgeBuffer per input port: fixed-depth FIFO of Slot handles (depth from InputPortInfo)
-  ├─ per-node runtime:
-  │    ├─ input_slots[port_count] (Slot handles waiting for keyed join)
-  │    ├─ filled_count / pending_key / busy / active_job
-  ├─ SourceLease: reserve(layout) → write payload → commit() auto DataKey + bind_key + enqueue
-  ├─ CompletionInbox (thread-safe)
-  └─ references to JobPool / SlotPool / Lane
+  ├─ nodes_[NodeId]           compact node table: id, TaskDescriptor, input port ids, output routes
+  ├─ edges_[PortId]           one fixed-capacity ring edge queue per input port (wraps common::RingBuffer<Slot>)
+  ├─ input_slots_[PortId]     one input Slot slot per input port
+  ├─ expected_key_[NodeId]    next expected key per node (0 = unset)
+  ├─ active_job_[NodeId] / phase_[NodeId]  active Job and phase (Idle/WaitingLane/Running/Publishing)
+  ├─ output_layouts_[OutPortId]  output LayoutId per output port
+  ├─ pending_sources_         fixed ring of source commits waiting for queue space
+  └─ SchedulerInbox           cross-thread completion/source event queue
 ```
 
-Scheduling loop:
+- Dense global input port ids double as edge ids and index both `edges_` and `input_slots_`. Output ports have their own dense ids and flat route rows "output port -> target input port array", supporting fan-out.
+- All fixed runtime arrays use `std::unique_ptr<T[]>`; cross-node references use indices; `TaskDescriptor::node_state` and `Job*` are non-owning pointers required by existing interfaces.
+- **SchedulerInbox**: cross-thread ingress built on `common::BoundedQueue<Event>`; events are completions (`Job*`) or source commits (`Slot`). Workers only enqueue and wake; source producers post via `commit_source()`. Total capacity is completion limit + source capacity; overflow rejects without blocking. The scheduler uses `try_pop()` non-blockingly and `wait_for_item()` to sleep.
+- **Source commit**: `acquire_source_slot()` gets a source-layout Slot from `SlotPool` for the producer to fill; `commit_source()` posts it to the inbox. The scheduler assigns a monotonic `DataKey`, calls `bind_key()`, and pushes handle copies into all source target queues once every target edge has room (`pending_sources_` preserves commit order). Source write into `SlotPool` is still one copy; zero-copy external shared-memory ingress is not implemented yet.
+- **Node staging and key alignment**: only an `Idle` node pulls queue heads into input slots; for `WaitingLane/Running/Publishing` nodes, queue heads remain in the edge queues. The first received key initializes `expected_key`; equal keys fill slots, stale keys are discarded, and newer keys raise `expected_key` and release older Slots from that node's slots.
+- **Dispatch**: when all input slots are ready with the same key, output Slots are acquired per output port and bound to that key; the scheduler builds Job bindings with reused scratch arrays and acquires a Job from `JobPool`. On success it clears input slots, sets `expected_key = key + 1`, enters `WaitingLane`, and tries `lane.try_submit()`; only after acceptance does it call `mark_running()` and enter `Running`.
+- **Completion and routing**: on success, the scheduler first checks that every target edge queue of every output route has room, then copies output Slot handles into all targets (fan-out only increments refcounts and shares the payload). If any target is full it enters `Publishing` and retries later; only after routing completes does it call `mark_completed()`, recycle the Job, and clear `active_job`. On failure, `mark_failed()` and minimal fail-fast cleanup stop dispatch, clear inputs/edge queues, let in-flight Jobs finish, and suppress their outputs.
+- **Stop**: idempotent `stop()`: stop source intake -> `lane.close()` -> `lane.drain()` -> process remaining completions (unsubmitted Jobs become `Canceled`, running Jobs finish with outputs suppressed) -> release all edge queues, input slots, pending sources, and Jobs.
+- **Driving**: non-blocking `pump()` and `run_until_idle()`; background scheduler thread, callback-based completion handling, and multi-lane frontend are not implemented yet.
 
-1. Source/upstream completion copies Slot handles along port `routes` into target port-edge buffers;
-2. when a node is not busy, pop each input port head if its key matches `pending_key` into the input slot array;
-3. once all input ports are filled with the same key → acquire output Slots per output layout from `SlotPool`, bind the same key → acquire a `Job` from `JobPool`, assemble it, and submit to a Lane;
-4. on Completion: publish outputs along routes on success; release outputs on failure; recycle Job, clear `busy`, continue with the next key;
-5. queue-full default is `RejectNew`, never blocking the scheduler thread; resource/queue waits are handled by later policies.
-
-Timeout/cancel responsibility split:
+Timeout/cancel responsibility split (to be added later):
 
 - scheduler: scheduling-level cancel/timeout (invocation stop, wait timeouts, logical cancellation of running Jobs with suppressed output);
-- Lane/backend: whether execution can actually be stopped (synchronous CPU tasks are non-preemptible; async backends may expose cancel);
+- Lane/backend: whether execution can actually be stopped (synchronous CPU tasks are non-preemptive; async backends may expose cancel);
 - node/upper layers: operation-level timeouts, feedback logic, and cancellation policy.
 
 ## 9. Observation and streaming direction (planned)
+
+Pure scheduling is implemented; the following observation/profiling hooks will attach at scheduler flow points in the next stage:
 
 - **Observation arena**: a separate fixed region outside `SlotPool`, keeping only the latest summary snapshot per channel (double buffer + version/`KeyStamp`); external reads are non-blocking and never backpressure writers; payload sampling uses explicit Tap nodes; history goes to a bounded Trace ring.
 - **Streaming buffers**: fixed-capacity record rings with key/seq sidecars, consumer cursors, and overflow policies; still in design and not part of the current Slot queue model.
@@ -183,16 +189,16 @@ Timeout/cancel responsibility split:
 | `execution` | Job, JobPool, Completion, Lane contract, task results |
 | `backend_cpu` | CPU Lane implementation |
 | `graph` | port templates, `Node` concept, static `Graph` building/validation/routing/adapter |
-| `runtime` | scheduler, port-edge buffers, node input slots, Source lease, observation arena |
+| `runtime` | single-threaded scheduler, SchedulerInbox, edge queues, input slots, source commit, fan-out routing, failure/stop cleanup |
 
 Dependency direction: `common`/`memory` are foundational; `buffer` depends on `memory`/`common`; `execution` depends on `buffer`/`memory`/`common`; `backend_cpu` depends on `execution`; `graph` depends on `memory`/`execution`/`common`; `runtime` composes `graph`/`buffer`/`execution`/backends.
 
 ## 11. Roadmap
 
-1. **Completed**: base primitives, `DataKey` and Slot key binding, Job key removal, Layout/SlotPool redesign, port templates, `Node` concept, static graph.
-2. **Minimal scheduler loop**: PortEdgeBuffer, node input slot arrays, Source lease, JobPool/CpuLane real-time assembly and routing, end-to-end tests.
-3. **Control and errors**: queue-full/backpressure, failure cleanup, invocation-level cancel, deadline/timeout.
-4. **Observation and streaming**: observation arena/Tap, streaming record buffers and consumer cursors.
+1. **Completed**: base primitives, `DataKey` and Slot key binding, Job key removal, Layout/SlotPool redesign, port templates, `Node` concept, static graph, single-threaded scheduler loop and end-to-end tests.
+2. **Control and errors**: complete queue-full/backpressure policies, invocation-level cancel, deadline/timeout.
+3. **Observation and profiling**: trace event ring, error log, aggregate stats, latest-snapshot observation arena/Tap; hook points are already identified.
+4. **Lane frontend and execution optimization**: multi-lane routing by capability/mode, batch submission/completion notification, static linear-chain fusion.
 5. **Dynamic graphs**: edit graph definitions and rebuild a new Graph, version switching in the control plane.
 6. **Heterogeneous backends**: CUDA Lane (stream/event, pinned/device memory, explicit transfers), later NPU.
 
